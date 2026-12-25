@@ -1,0 +1,1129 @@
+/**
+ * c-drive-monitor — browser entry (loaded by DSH as a raw client module).
+ * It uses only the React instance supplied by the host; no second React, UI
+ * framework, remote service or CDN dependency is shipped with this plugin.
+ */
+window.__ModuleLoader__.load({
+  id: 'c-drive-monitor',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useState, useEffect, useRef, useMemo } = React
+    const PANEL_ID = 'c-drive-monitor'
+    const PRODUCT_NAME = 'C盘监控'
+    const GIB = 1024 ** 3
+    const REFRESH_MS = 15000
+
+    let API_ROOT = '/api/cdrive-monitor/'
+    try { API_ROOT = new URL('api/cdrive-monitor/', document.baseURI).href } catch {}
+
+    function apiUrl(path) { return API_ROOT + String(path).replace(/^\/+/, '') }
+
+    async function apiRequest(path, options) {
+      const init = { credentials: 'same-origin', cache: 'no-store', ...options }
+      if (init.body !== undefined && typeof init.body !== 'string') {
+        init.body = JSON.stringify(init.body)
+        init.headers = { 'content-type': 'application/json', ...(init.headers || {}) }
+      }
+      const response = await fetch(apiUrl(path), init)
+      let body = null
+      try { body = await response.json() } catch {}
+      if (!response.ok) {
+        const detail = body && body.error ? body.error : null
+        const error = new Error((detail && detail.message) || `请求失败（HTTP ${response.status}）`)
+        error.code = detail && detail.code
+        error.status = response.status
+        throw error
+      }
+      if (!body) throw new Error('服务器返回了空响应')
+      return body
+    }
+
+    const RANGES = [
+      ['1h', '1 小时'], ['6h', '6 小时'], ['24h', '24 小时'], ['7d', '7 天'],
+      ['30d', '30 天'], ['90d', '90 天'], ['all', '全部'],
+    ]
+    const TABS = [
+      ['overview', '总览'], ['sources', '写入线索'], ['history', '时间点'],
+      ['alerts', '预警'], ['settings', '设置'],
+    ]
+    const PROCESS_LABELS = {
+      ok: '正常', baseline: '正在建立基线', degraded: '本轮读取失败', unavailable: '暂不可用', disabled: '未启用',
+    }
+    const DEFAULT_FORM = {
+      intervalSec: '60', retentionDays: '30', collectProcesses: true, paused: false,
+      alertsEnabled: true, lowSpaceEnabled: true, rapidEnabled: true,
+      warnFreeGiB: '20', warnUsedPct: '90', critFreeGiB: '8', critUsedPct: '95',
+      rapidGiB: '5', rapidWindowMin: '30',
+    }
+    const NUMERIC_FIELDS = [
+      'intervalSec', 'retentionDays', 'warnFreeGiB', 'warnUsedPct', 'critFreeGiB',
+      'critUsedPct', 'rapidGiB', 'rapidWindowMin',
+    ]
+    const BOOL_FIELDS = ['collectProcesses', 'paused', 'alertsEnabled', 'lowSpaceEnabled', 'rapidEnabled']
+
+    function asNumber(value) {
+      if (typeof value === 'bigint') return Number(value)
+      if (typeof value === 'string') return Number(value)
+      return Number(value || 0)
+    }
+    function formatBytes(value, digits) {
+      let number = asNumber(value)
+      if (!Number.isFinite(number)) return '—'
+      if (number < 0) return '−' + formatBytes(-number, digits)
+      if (number < 1024) return `${Math.round(number)} B`
+      let index = 0
+      while (number >= 1024 && index < 4) { number /= 1024; index++ }
+      const places = digits === undefined ? (number >= 100 ? 1 : 2) : digits
+      return `${number.toFixed(places)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][index]}`
+    }
+    function signedBytes(value) {
+      const n = asNumber(value)
+      return `${n > 0 ? '+' : n < 0 ? '−' : ''}${formatBytes(Math.abs(n))}`
+    }
+    function formatPercent(value, digits = 1) {
+      const n = asNumber(value)
+      return Number.isFinite(n) ? `${n.toFixed(digits)}%` : '—'
+    }
+    function pad2(value) { return String(value).padStart(2, '0') }
+    function formatDateTime(t, withYear = false) {
+      if (!Number.isFinite(t)) return '—'
+      const d = new Date(t)
+      const date = `${withYear ? d.getFullYear() + '-' : ''}${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+      return `${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+    }
+    function formatClock(t) {
+      if (!Number.isFinite(t)) return '—'
+      const d = new Date(t)
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+    }
+    function formatRelative(t, now = Date.now()) {
+      if (!Number.isFinite(t)) return '—'
+      const diff = Math.max(0, now - t)
+      if (diff < 45000) return '刚刚'
+      if (diff < 3600000) return `${Math.max(1, Math.round(diff / 60000))} 分钟前`
+      if (diff < 86400000) return `${Math.round(diff / 3600000)} 小时前`
+      return formatDateTime(t)
+    }
+    function formatAxisTime(t, spanMs) {
+      const d = new Date(t)
+      if (spanMs > 2 * 86400000) return `${d.getMonth() + 1}/${d.getDate()}`
+      if (spanMs > 3600000) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+      return `${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+    }
+    function formatEta(hours) {
+      if (!Number.isFinite(hours) || hours <= 0) return '—'
+      if (hours < 1 / 60) return '不足 1 分钟'
+      if (hours < 1) return `约 ${Math.ceil(hours * 60)} 分钟`
+      if (hours < 48) return `约 ${hours.toFixed(1)} 小时`
+      if (hours > 24 * 365 * 100) return '超过 100 年'
+      return `约 ${(hours / 24).toFixed(1)} 天`
+    }
+    function etaReasonText(reason) {
+      if (reason === 'ok') return '按当前连续区间的平均净增速估算'
+      if (reason === 'not_growing') return '连续区间内没有净增长'
+      if (reason === 'insufficient_continuous_data') return '连续观测还不够，暂不估算'
+      return '有数据后才会估算'
+    }
+    function rangeLabel(id) {
+      const found = RANGES.find(r => r[0] === id)
+      return found ? found[1] : id
+    }
+    function prefsToForm(prefs) {
+      const form = { ...DEFAULT_FORM }
+      for (const key of NUMERIC_FIELDS) form[key] = String(prefs[key])
+      for (const key of BOOL_FIELDS) form[key] = Boolean(prefs[key])
+      return form
+    }
+    function formDirty(form, saved) {
+      return NUMERIC_FIELDS.concat(BOOL_FIELDS).some(key => String(form[key]) !== String(saved[key]))
+    }
+    function validateForm(form) {
+      const p = {}
+      for (const key of NUMERIC_FIELDS) {
+        const raw = String(form[key]).trim()
+        if (!raw || !Number.isFinite(Number(raw))) return { error: '请填写所有数值设置。' }
+        p[key] = Number(raw)
+      }
+      for (const key of BOOL_FIELDS) p[key] = Boolean(form[key])
+      if (!Number.isInteger(p.intervalSec) || p.intervalSec < 30 || p.intervalSec > 3600) return { error: '采样间隔必须是 30 到 3600 秒之间的整数。' }
+      if (!Number.isInteger(p.retentionDays) || p.retentionDays < 1 || p.retentionDays > 365) return { error: '容量记录保留天数必须是 1 到 365 之间的整数。' }
+      if (p.warnFreeGiB < 0.1 || p.critFreeGiB < 0.1 || p.rapidGiB < 0.1) return { error: '空间阈值不能小于 0.1 GiB。' }
+      if (p.warnUsedPct < 1 || p.warnUsedPct > 100 || p.critUsedPct < 1 || p.critUsedPct > 100) return { error: '使用率阈值必须在 1% 到 100% 之间。' }
+      if (p.critFreeGiB > p.warnFreeGiB) return { error: '严重可用空间阈值不能大于提醒阈值。' }
+      if (p.critUsedPct < p.warnUsedPct) return { error: '严重使用率阈值不能低于提醒阈值。' }
+      if (!Number.isInteger(p.rapidWindowMin) || p.rapidWindowMin < 5 || p.rapidWindowMin > 1440) return { error: '快速增长观察窗口必须是 5 到 1440 分钟之间的整数。' }
+      return { value: p }
+    }
+
+    function ErrorBox({ message, onRetry }) {
+      return h('div', { className: 'cdm-error-box', role: 'alert' },
+        h('div', { className: 'cdm-error-mark', 'aria-hidden': 'true' }, '!'),
+        h('div', { className: 'cdm-error-copy' },
+          h('strong', null, '数据暂时不可用'),
+          h('span', null, message || '请稍后再试。')),
+        onRetry ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', onClick: onRetry }, '重试') : null)
+    }
+    function Loading({ label = '正在读取数据…' }) {
+      return h('div', { className: 'cdm-loading', role: 'status' },
+        h('span', { className: 'cdm-spinner', 'aria-hidden': 'true' }),
+        h('span', null, label))
+    }
+    function Empty({ title, children }) {
+      return h('div', { className: 'cdm-empty' }, h('strong', null, title), children ? h('p', null, children) : null)
+    }
+    function Badge({ tone = 'neutral', children, dot = false }) {
+      return h('span', { className: `cdm-badge cdm-badge-${tone}` },
+        dot ? h('span', { className: 'cdm-dot', 'aria-hidden': 'true' }) : null, children)
+    }
+
+    function DriveIcon({ size = 20 }) {
+      return h('svg', { width: size, height: size, viewBox: '0 0 32 32', fill: 'none', 'aria-hidden': 'true' },
+        h('rect', { x: 4, y: 7, width: 24, height: 18, rx: 5, stroke: 'currentColor', strokeWidth: 2.2 }),
+        h('path', { d: 'M4 15h24', stroke: 'currentColor', strokeWidth: 2.2 }),
+        h('circle', { cx: 22, cy: 20, r: 2, fill: 'currentColor' }),
+        h('path', { d: 'M8 11h7', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round' }))
+    }
+    function SmallIcon({ name }) {
+      const paths = {
+        alert: h('path', { d: 'M12 8v5m0 3.2v.1M10.3 3.9 2.8 16.8A2 2 0 0 0 4.5 19.8h15a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z' }),
+        info: h('path', { d: 'M12 11v6m0-9.2v.1M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z' }),
+        trend: h('path', { d: 'm3 17 6-6 4 4 8-9m0 0h-5m5 0v5' }),
+        clock: h('path', { d: 'M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z' }),
+        shield: h('path', { d: 'M12 3 4 6v6c0 4.5 3.2 7.8 8 9 4.8-1.2 8-4.5 8-9V6l-8-3Zm-3 9 2 2 4-4' }),
+      }
+      return h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, paths[name] || paths.info)
+    }
+
+    function healthInfo(health) {
+      if (!health) return { label: '等待数据', tone: 'neutral' }
+      if (health.state === 'error') return { label: '启动失败', tone: 'danger' }
+      if (health.state === 'starting') return { label: '准备中', tone: 'info' }
+      if (health.state === 'degraded') return { label: '采样降级', tone: 'warn' }
+      return health.sampling ? { label: '正在采样', tone: 'info' } : { label: '运行正常', tone: 'ok' }
+    }
+
+    function RangePicker({ range, onChange }) {
+      return h('div', { className: 'cdm-range', role: 'group', 'aria-label': '统计范围' },
+        h('span', { className: 'cdm-range-label' }, '统计范围'),
+        RANGES.map(([id, label]) => h('button', {
+          key: id, type: 'button', className: `cdm-range-btn${id === range ? ' is-active' : ''}`,
+          'aria-pressed': id === range, onClick: () => onChange(id),
+        }, label)))
+    }
+
+    function Gauge({ used, total, severity }) {
+      const pct = total > 0 ? Math.max(0, Math.min(100, used / total * 100)) : 0
+      return h('div', { className: `cdm-gauge cdm-gauge-${severity}`, role: 'img', 'aria-label': `C 盘已使用 ${formatPercent(pct)}` },
+        h('svg', { viewBox: '0 0 140 140', width: 160, height: 160, 'aria-hidden': 'true' },
+          h('circle', { cx: 70, cy: 70, r: 54, className: 'cdm-gauge-track' }),
+          h('circle', {
+            cx: 70, cy: 70, r: 54, className: 'cdm-gauge-fill', pathLength: 100,
+            strokeDasharray: '100', strokeDashoffset: 100 - pct, transform: 'rotate(-90 70 70)',
+          })),
+        h('div', { className: 'cdm-gauge-center' },
+          h('strong', null, formatPercent(pct)),
+          h('span', null, '已使用')))
+    }
+
+    /**
+     * Multi-segment SVG trend. A gap starts a new path instead of inventing a
+     * straight line across missing samples. Dense buckets expose min–max.
+     */
+    function TrendChart({ points }) {
+      const [hover, setHover] = useState(null)
+      const geometry = useMemo(() => {
+        if (!points || !points.length) return null
+        const W = 920, H = 280, L = 66, R = 18, T = 18, B = 36
+        const iw = W - L - R, ih = H - T - B
+        const t0 = points[0].t, t1 = points[points.length - 1].t
+        const spanT = Math.max(1, t1 - t0)
+        const values = points.flatMap(p => [p.used, Number.isFinite(p.minUsed) ? p.minUsed : p.used, Number.isFinite(p.maxUsed) ? p.maxUsed : p.used])
+        const dataMin = Math.min(...values), dataMax = Math.max(...values)
+        const spread = Math.max(dataMax - dataMin, GIB, Math.max(dataMax, 1) * 0.02)
+        const yMin = Math.max(0, dataMin - spread * 0.12), yMax = dataMax + spread * 0.12
+        const rangeY = Math.max(1, yMax - yMin)
+        const x = t => t1 === t0 ? L + iw / 2 : L + iw * ((t - t0) / spanT)
+        const y = bytes => T + ih * (1 - (bytes - yMin) / rangeY)
+        let path = ''
+        points.forEach((p, index) => {
+          const command = index === 0 || p.gap ? 'M' : 'L'
+          path += `${command}${x(p.t).toFixed(2)},${y(p.used).toFixed(2)} `
+        })
+        const yTicks = Array.from({ length: 5 }, (_, i) => yMin + (rangeY * i / 4))
+        const xTicks = points.length === 1 ? [t0] : [0, 1, 2, 3, 4].map(i => t0 + spanT * i / 4)
+        return { W, H, L, R, T, B, iw, ih, x, y, path: path.trim(), yTicks, xTicks, spanT, t0, t1 }
+      }, [points])
+      if (!geometry) return h(Empty, { title: '还没有可绘制的数据', children: '新采样写入后会在这里显示容量曲线。' })
+      const info = hover !== null ? points[hover] : null
+      const gapCount = points.reduce((n, p) => n + (p.gap ? 1 : 0), 0)
+      const pick = event => {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (!rect.width) return
+        const svgX = (event.clientX - rect.left) / rect.width * geometry.W
+        let best = 0, distance = Infinity
+        points.forEach((p, i) => {
+          const d = Math.abs(geometry.x(p.t) - Math.min(geometry.W - geometry.R, Math.max(geometry.L, svgX)))
+          if (d < distance) { distance = d; best = i }
+        })
+        setHover(best)
+      }
+      return h('div', { className: 'cdm-chart-wrap' },
+        h('svg', {
+          className: 'cdm-chart-svg', viewBox: `0 0 ${geometry.W} ${geometry.H}`, role: 'img',
+          'aria-label': `C 盘已用空间趋势，共 ${points.length} 个数据点`,
+          onPointerMove: pick, onPointerLeave: () => setHover(null),
+        },
+        geometry.yTicks.map((value, i) => h('g', { key: `y${i}` },
+          h('line', { x1: geometry.L, x2: geometry.W - geometry.R, y1: geometry.y(value), y2: geometry.y(value), className: 'cdm-chart-grid' }),
+          h('text', { x: geometry.L - 10, y: geometry.y(value) + 4, textAnchor: 'end', className: 'cdm-chart-tick' }, formatBytes(value, 1)))),
+        geometry.xTicks.map((t, i) => h('text', {
+          key: `x${i}`, x: geometry.x(t), y: geometry.H - 10,
+          textAnchor: i === 0 ? 'start' : i === geometry.xTicks.length - 1 ? 'end' : 'middle', className: 'cdm-chart-tick',
+        }, formatAxisTime(t, geometry.spanT))),
+        points.map((p, i) => Number.isFinite(p.minUsed) && Number.isFinite(p.maxUsed) && p.maxUsed > p.minUsed
+          ? h('line', {
+            key: `v${i}`, x1: geometry.x(p.t), x2: geometry.x(p.t), y1: geometry.y(p.minUsed), y2: geometry.y(p.maxUsed),
+            className: 'cdm-chart-range',
+          }) : null),
+        h('path', { d: geometry.path, className: 'cdm-chart-line' }),
+        points.map((p, i) => p.gap || points.length <= 30 || i === points.length - 1
+          ? h('circle', {
+            key: `p${i}`, cx: geometry.x(p.t), cy: geometry.y(p.used), r: p.gap ? 3.3 : 2.1,
+            className: p.gap ? 'cdm-chart-gap' : 'cdm-chart-dot',
+          }) : null),
+        info ? h('g', { pointerEvents: 'none' },
+          h('line', { x1: geometry.x(info.t), x2: geometry.x(info.t), y1: geometry.T, y2: geometry.H - geometry.B, className: 'cdm-chart-cursor' }),
+          h('circle', { cx: geometry.x(info.t), cy: geometry.y(info.used), r: 5, className: 'cdm-chart-hoverdot' })) : null,
+        h('rect', {
+          x: geometry.L, y: geometry.T, width: geometry.iw, height: geometry.ih, fill: 'transparent',
+          style: { cursor: 'crosshair' },
+        })),
+        info ? h('div', { className: 'cdm-chart-tip', role: 'status' },
+          h('strong', null, formatDateTime(info.t, true)),
+          h('div', null, h('span', null, '已用'), h('b', null, formatBytes(info.used))),
+          h('div', null, h('span', null, '可用'), h('b', null, formatBytes(info.available))),
+          info.count > 1 ? h('small', null, `聚合 ${info.count} 个采样 · ${formatBytes(info.minUsed)} – ${formatBytes(info.maxUsed)}`) : null) : null,
+        h('div', { className: 'cdm-chart-legend' },
+          h('span', null, h('i', { className: 'cdm-legend-line' }), '已用空间趋势'),
+          gapCount ? h('span', null, h('i', { className: 'cdm-legend-gap' }), '断点不连线') : null,
+          h('span', { className: 'cdm-chart-hint' }, '将指针移到图上查看具体时间点')))
+    }
+
+    function StatsGrid({ stats }) {
+      const has = stats.count > 0
+      const rate = stats.avgNetBytesPerHour
+      const eta = stats.etaReason === 'ok' ? formatEta(stats.etaHours) : '暂不可估算'
+      return h('div', { className: 'cdm-stat-grid' },
+        h('div', { className: 'cdm-stat' },
+          h('span', { className: 'cdm-stat-label' }, '区间净变化'),
+          h('strong', { className: `cdm-stat-value${has && stats.delta > 0 ? ' is-up' : ''}` }, has ? signedBytes(stats.delta) : '—'),
+          h('small', null, has ? `${stats.count} 个采样 · ${stats.gapCount} 个断点` : '尚无数据')),
+        h('div', { className: 'cdm-stat' },
+          h('span', { className: 'cdm-stat-label' }, '平均净增速'),
+          h('strong', { className: 'cdm-stat-value' }, rate === null ? '—' : `${rate > 0 ? '+' : rate < 0 ? '−' : ''}${formatBytes(Math.abs(rate), 2)}/小时`),
+          h('small', null, rate === null ? '连续观测不足' : '只统计无断点的连续区间')),
+        h('div', { className: 'cdm-stat' },
+          h('span', { className: 'cdm-stat-label' }, '预计填满剩余空间'),
+          h('strong', { className: 'cdm-stat-value' }, eta),
+          h('small', null, etaReasonText(stats.etaReason))),
+        h('div', { className: 'cdm-stat' },
+          h('span', { className: 'cdm-stat-label' }, '区间内已用峰值'),
+          h('strong', { className: 'cdm-stat-value' }, has ? formatBytes(stats.maxUsed) : '—'),
+          h('small', null, has && Number.isFinite(stats.maxSingleIncrease) ? `相邻采样最大单次增量 ${formatBytes(stats.maxSingleIncrease)}` : '仅容量读数，不含进程明细')))
+    }
+
+    function AlertSummary({ alert }) {
+      const low = alert.kind === 'low_space'
+      return h('div', { className: `cdm-alert-summary cdm-alert-${alert.severity}` },
+        h('span', { className: 'cdm-alert-icon' }, h(SmallIcon, { name: 'alert' })),
+        h('div', { className: 'cdm-alert-copy' },
+          h('strong', null, low ? (alert.severity === 'critical' ? 'C 盘空间严重不足' : 'C 盘可用空间偏低') : 'C 盘正在快速增长'),
+          h('span', null, alertSummaryText(alert))),
+        h('span', { className: 'cdm-alert-since' }, `${formatDateTime(alert.startedAt)} 起`))
+    }
+    function alertSummaryText(alert) {
+      if (alert.kind === 'low_space') {
+        const parts = []
+        if (Number.isFinite(alert.threshold?.freeGiB)) parts.push(`可用空间低于 ${alert.threshold.freeGiB} GiB`)
+        if (Number.isFinite(alert.threshold?.usedPct)) parts.push(`使用率达到 ${alert.threshold.usedPct}%`)
+        return parts.length ? parts.join(' 或 ') : '可用空间触及设定阈值'
+      }
+      const window = Number.isFinite(alert.threshold?.windowMin) ? alert.threshold.windowMin : null
+      const amount = alert.threshold?.rapidGiB
+      return `${window ? `最近 ${window} 分钟` : '短时间内'}已用空间增加${Number.isFinite(amount) ? `达到 ${amount} GiB` : '超过阈值'}`
+    }
+
+    function Overview({ data, onNavigate }) {
+      const latest = data.latest
+      const prefs = data.preferences
+      const stats = data.stats
+      const active = data.activeAlerts || []
+      const capacityState = healthInfo(data.health)
+      const severity = active.some(a => a.severity === 'critical') ? 'danger' : active.some(a => a.severity === 'warning') ? 'warn' : 'normal'
+      const pct = latest ? latest.used / latest.total * 100 : 0
+      const delta = data.latestDelta
+      return h(React.Fragment, null,
+        h('section', { className: 'cdm-card cdm-hero', 'aria-label': 'C 盘当前容量' },
+          h('div', { className: 'cdm-hero-main' },
+            h(Gauge, { used: latest ? latest.used : 0, total: latest ? latest.total : 0, severity }),
+            h('div', { className: 'cdm-hero-copy' },
+              h('span', { className: 'cdm-eyebrow' }, 'C 盘 · 当前状态'),
+              latest ? h('div', { className: 'cdm-used-line' },
+                h('strong', null, formatBytes(latest.used)),
+                h('span', null, `已用 / 共 ${formatBytes(latest.total)}`)) : h('div', { className: 'cdm-used-line' }, h('strong', null, '等待首次采样')),
+              latest ? h('div', { className: 'cdm-free-line' },
+                h('span', null, h('i', { className: 'cdm-free-dot' }), `剩余 ${formatBytes(latest.available)}`),
+                h('span', null, `可用 ${formatPercent(Math.max(0, 100 - pct))}`)) : h('div', { className: 'cdm-free-line' }, h('span', null, '首次采样完成后会显示容量和历史变化。')),
+              latest && prefs ? h('div', { className: 'cdm-hero-chips' },
+                h(Badge, { tone: prefs.paused ? 'warn' : 'neutral' }, prefs.paused ? '自动采样已暂停' : `每 ${prefs.intervalSec} 秒自动采样`),
+                prefs.collectProcesses ? h(Badge, { tone: 'neutral' }, '进程写入线索已开启') : h(Badge, { tone: 'warn' }, '未开启进程线索'),
+                prefs.alertsEnabled ? null : h(Badge, { tone: 'warn' }, '预警已关闭')) : null)),
+          h('div', { className: 'cdm-hero-metrics' },
+            h('div', { className: 'cdm-mini' },
+              h('span', null, '较上次采样'),
+              h('strong', { className: delta === null || delta === undefined ? '' : delta > 0 ? 'is-up' : '' }, delta === null || delta === undefined ? '—' : signedBytes(delta)),
+              h('small', null, delta === null || delta === undefined ? '至少需要两个时间点' : delta > 0 ? '已用空间增加' : delta < 0 ? '已用空间减少' : '没有变化')),
+            h('div', { className: 'cdm-mini' },
+              h('span', null, '最近记录'),
+              h('strong', null, latest ? formatClock(latest.t) : '—'),
+              h('small', null, latest ? `${formatDateTime(latest.t, true)} · ${formatRelative(latest.t)}` : '还没有时间点')),
+            h('div', { className: 'cdm-mini' },
+              h('span', null, '监视器状态'),
+              h('strong', null, capacityState.label),
+              h('small', null, data.health?.lastError?.message ? '上次采样出现异常' : latest ? '容量读数来自本机采样' : '首次读取后会显示')))),
+
+        active.length ? h('div', { className: 'cdm-alert-stack' },
+          active.slice(0, 3).map(alert => h('button', {
+            key: alert.id, type: 'button', className: 'cdm-alert-action', onClick: () => onNavigate('alerts'),
+            title: '查看预警详情',
+          }, h(AlertSummary, { alert }))),
+          active.length > 3 ? h('button', { type: 'button', className: 'cdm-link-btn', onClick: () => onNavigate('alerts') }, `还有 ${active.length - 3} 条预警`) : null) : null,
+
+        h('section', { className: 'cdm-card cdm-section' },
+          h('div', { className: 'cdm-section-head' },
+            h('div', null,
+              h('h2', null, '容量变化趋势'),
+              h('p', null, `${rangeLabel(data.range)}内 C 盘已用空间。相邻点按真实时间排列，密集区间会自动聚合。`)),
+            stats.count > 1 ? h('span', { className: 'cdm-muted' }, `${formatDateTime(stats.actualStart)} → ${formatDateTime(stats.actualEnd)}`) : null),
+          h(TrendChart, { points: data.points }),
+          h(StatsGrid, { stats })),
+        latest ? null : h('div', { className: 'cdm-waiting-note' },
+          h('span', { className: 'cdm-spinner', 'aria-hidden': 'true' }),
+          h('p', null, '正在建立第一条 C 盘容量记录。首次进程写入线索需要两次读取才能算出增量，请稍候。')))
+    }
+
+    function Sources({ sources, preferences }) {
+      const software = sources.software || []
+      const coverage = sources.coverage || {}
+      const state = sources.currentProcess?.state || 'unavailable'
+      const notes = []
+      if (preferences && !preferences.collectProcesses) notes.push('「记录进程写入线索」当前未开启，因此不会出现新的进程候选。可在设置中开启。')
+      if (state === 'baseline') notes.push('已开启进程写入线索，正在等待建立基线；通常下一次采样后会出现候选。')
+      if (state === 'degraded' || state === 'unavailable') notes.push(`本轮进程读取${PROCESS_LABELS[state] || '失败'}${sources.currentProcess?.note ? '：' + sources.currentProcess.note : ''}。容量记录不受影响。`)
+      if (coverage.limited) notes.push(`进程明细只保留 ${coverage.detailDays} 天；所选范围更早的部分只有 C 盘容量记录。`)
+      if (state === 'ok' && software.length === 0) notes.push('没有进程进入本轮写入量前列。这可能代表写入活动较低，也可能只是没有明显的候选。')
+      return h(React.Fragment, null,
+        h('section', { className: 'cdm-card cdm-callout' },
+          h('span', { className: 'cdm-callout-icon' }, h(SmallIcon, { name: 'info' })),
+          h('div', null,
+            h('strong', null, '这里是写入线索，不是完整的软件归属账单'),
+            h('p', null, '每轮只记录写入量最高的最多 12 个进程，候选值来自 Windows 进程的 IO 写入计数之差。它可能包含缓存或重复的内存映射写入，也不等于 C 盘容量的净变化；未进入前 12 名的进程不会出现。请用它寻找调查方向，再结合容量的真实增减判断。'))),
+        h('div', { className: 'cdm-inline-meta' },
+          h('span', null, `范围：${rangeLabel(sources.range)}`),
+          h('span', null, `已检查 ${coverage.processSampleCount || 0} 次进程采样`),
+          h('span', null, `其中有候选的采样 ${coverage.candidateSamples || 0} 次`),
+          h('span', null, `当前进程读取：${PROCESS_LABELS[state] || state}`)),
+        notes.length ? h('div', { className: 'cdm-note-stack' }, notes.map((note, i) => h('div', { className: 'cdm-inline-note', key: i }, h(SmallIcon, { name: 'info' }), h('span', null, note)))) : null,
+        software.length ? h('section', { className: 'cdm-card cdm-section' },
+          h('div', { className: 'cdm-section-head' },
+            h('div', null,
+              h('h2', null, '写入活跃候选'),
+              h('p', null, `这些软件在所选范围内进入过单轮写入量前列。按候选写入活动从高到低排列。`)),
+            h('span', { className: 'cdm-muted' }, `候选合计 ${formatBytes(sources.totalCandidateBytes)}`)),
+          h('div', { className: 'cdm-table-wrap' },
+            h('table', { className: 'cdm-table' },
+              h('thead', null, h('tr', null,
+                h('th', { className: 'cdm-rank-col' }, '排名'),
+                h('th', null, '软件 / 发布者'),
+                h('th', { className: 'cdm-activity-col' }, '候选写入量累计'),
+                h('th', { className: 'cdm-count-col' }, '出现次数'),
+                h('th', null, '最近活跃'))),
+              h('tbody', null, software.map((row, index) => {
+                const max = BigInt(software[0].writeBytes) || 1n
+                const width = Math.max(2, Number(BigInt(row.writeBytes) * 100n / max))
+                return h('tr', { key: row.id },
+                  h('td', { className: 'cdm-rank-col' }, h('span', { className: `cdm-rank${index < 3 ? ' is-top' : ''}` }, index + 1)),
+                  h('td', null,
+                    h('div', { className: 'cdm-source-name' }, row.name || row.exe || '未知进程'),
+                    h('div', { className: 'cdm-source-sub' }, row.publisher ? `${row.publisher} · ${row.exe || row.name}` : (row.exe || '发布者未知')),
+                    h('div', { className: 'cdm-source-path', title: row.path }, row.path)),
+                  h('td', { className: 'cdm-activity-col' },
+                    h('strong', null, formatBytes(row.writeBytes)),
+                    h('div', { className: 'cdm-activity-bar' }, h('i', { style: { width: `${width}%` } }))),
+                  h('td', { className: 'cdm-count-col' }, `${row.sampleCount} 次`),
+                  h('td', null, h('div', null, formatDateTime(row.lastActiveAt)), h('div', { className: 'cdm-source-sub' }, formatRelative(row.lastActiveAt))))
+              }))))) : null)
+    }
+
+    function HistoryPanel({ revision }) {
+      const [changesOnly, setChangesOnly] = useState(false)
+      const [data, setData] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [more, setMore] = useState(false)
+      const [error, setError] = useState('')
+      const requestSeq = useRef(0)
+      async function loadFirst(signal) {
+        const seq = ++requestSeq.current
+        setLoading(true); setError('')
+        try {
+          const result = await apiRequest(`history?limit=25&changesOnly=${changesOnly}`, { signal })
+          if (seq === requestSeq.current) setData(result)
+        } catch (err) {
+          if (err.name !== 'AbortError' && seq === requestSeq.current) setError(err.message)
+        } finally { if (seq === requestSeq.current) setLoading(false) }
+      }
+      useEffect(() => {
+        const controller = new AbortController()
+        loadFirst(controller.signal)
+        return () => { requestSeq.current++; controller.abort() }
+      }, [changesOnly, revision])
+      async function loadMore() {
+        if (!data?.nextCursor || more) return
+        setMore(true); setError('')
+        const seq = requestSeq.current
+        try {
+          const result = await apiRequest(`history?limit=25&changesOnly=${changesOnly}&before=${encodeURIComponent(data.nextCursor)}`)
+          if (seq !== requestSeq.current) return
+          setData(previous => ({
+            ...result, items: previous.items.concat(result.items),
+            nextCursor: result.nextCursor, hasMore: result.hasMore,
+          }))
+        } catch (err) { if (seq === requestSeq.current) setError(err.message) }
+        finally { if (seq === requestSeq.current) setMore(false) }
+      }
+      return h(React.Fragment, null,
+        h('div', { className: 'cdm-list-toolbar' },
+          h('div', null,
+            h('h2', { className: 'cdm-panel-title' }, '容量时间点记录'),
+            h('p', { className: 'cdm-panel-subtitle' }, '每次采样都作为独立时间点保存。表中的“较前一个”与上一个实际时间点比较，即使中间有断点。')),
+          h('label', { className: 'cdm-check cdm-check-inline' },
+            h('input', { type: 'checkbox', checked: changesOnly, onChange: event => setChangesOnly(event.target.checked) }),
+            h('span', null, '只看有变化或断点的记录'))),
+        error && !data ? h(ErrorBox, { message: error, onRetry: () => loadFirst() }) : null,
+        loading && !data ? h(Loading, { label: '正在读取历史时间点…' }) : null,
+        data && !data.items.length && !loading ? h(Empty, { title: changesOnly ? '所选条件下没有变化记录' : '还没有容量时间点', children: changesOnly ? '取消筛选可查看所有采样。' : '第一次采样完成后，这里会出现记录。' }) : null,
+        data && data.items.length ? h('section', { className: 'cdm-card cdm-table-card' },
+          h('div', { className: 'cdm-table-wrap' },
+            h('table', { className: 'cdm-table' },
+              h('thead', null, h('tr', null,
+                h('th', null, '时间'), h('th', null, '已用空间'), h('th', null, '可用空间'),
+                h('th', null, '较前一个时间点'), h('th', null, '进程线索'), h('th', null, '标记'))),
+              h('tbody', null, data.items.map(item => {
+                const delta = item.delta
+                const pState = item.processExpired ? '已过期' : item.process ? PROCESS_LABELS[item.process.state] || item.process.state : '未记录'
+                return h('tr', { key: item.id },
+                  h('td', null, h('span', { className: 'cdm-mono' }, formatDateTime(item.t, true))),
+                  h('td', null, formatBytes(item.used)),
+                  h('td', null, formatBytes(item.available)),
+                  h('td', { className: delta > 0 ? 'cdm-up' : delta < 0 ? 'cdm-down' : '' }, delta === null || delta === undefined ? '—' : signedBytes(delta)),
+                  h('td', null, pState),
+                  h('td', null, item.gap ? h(Badge, { tone: 'warn' }, '采样断点') : h(Badge, { tone: 'neutral' }, '正常')))
+              }))),
+          h('div', { className: 'cdm-table-footer' },
+            h('span', { className: 'cdm-muted' }, `已显示 ${data.items.length} 条${data.hasMore ? '，还有更多' : '，已到底'}`),
+            data.hasMore ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', disabled: more, onClick: loadMore }, more ? '加载中…' : '加载更早记录') : null))) : null,
+        error && data ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `加载失败：${error}`) : null)
+    }
+
+    function AlertCard({ alert }) {
+      const low = alert.kind === 'low_space'
+      const active = alert.status === 'active'
+      const metric = []
+      if (low) {
+        metric.push(`已用峰值 ${formatPercent(alert.peakUsedPct)}`)
+        metric.push(`最低可用 ${formatBytes(alert.minFreeBytes)}`)
+      } else {
+        const peak = alert.peakDeltaBytes ?? alert.currentDeltaBytes
+        if (peak !== undefined) metric.push(`窗口内最大增量 ${formatBytes(peak)}`)
+        metric.push(`已用峰值 ${formatPercent(alert.peakUsedPct)}`)
+      }
+      return h('article', { className: `cdm-card cdm-alert-card cdm-alert-card-${alert.severity}${active ? ' is-active' : ''}` },
+        h('div', { className: 'cdm-alert-card-head' },
+          h('div', { className: 'cdm-alert-card-title' },
+            h('span', { className: 'cdm-alert-icon' }, h(SmallIcon, { name: low ? 'shield' : 'trend' })),
+            h('div', null,
+              h('h3', null, low ? (alert.severity === 'critical' ? 'C 盘空间严重不足' : 'C 盘可用空间偏低') : 'C 盘短时间内增长过快'),
+              h('p', null, alertSummaryText(alert)))),
+          h('div', { className: 'cdm-alert-badges' },
+            h(Badge, { tone: alert.severity === 'critical' ? 'danger' : 'warn' }, alert.severity === 'critical' ? '严重' : '提醒'),
+            h(Badge, { tone: active ? 'danger' : 'ok', dot: true }, active ? '进行中' : '已恢复'))),
+        h('div', { className: 'cdm-alert-facts' },
+          h('span', null, `开始 ${formatDateTime(alert.startedAt, true)}`),
+          alert.resolvedAt ? h('span', null, `解除 ${formatDateTime(alert.resolvedAt, true)}`) : h('span', null, `最近更新 ${formatDateTime(alert.updatedAt, true)}`),
+          metric.map((text, i) => h('span', { key: i }, text))),
+        !active && alert.resolution ? h('div', { className: 'cdm-alert-resolution' }, `解除原因：${resolutionText(alert.resolution)}`) : null)
+    }
+    function resolutionText(resolution) {
+      return ({ recovered: '条件恢复正常', escalated: '升级到更严重的级别', downgraded: '降级为提醒', disabled: '相关预警已关闭', cleared: '历史记录已清理' })[resolution] || resolution
+    }
+    function AlertsPanel({ revision }) {
+      const [data, setData] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [more, setMore] = useState(false)
+      const [error, setError] = useState('')
+      const seq = useRef(0)
+      async function loadFirst(signal) {
+        const id = ++seq.current
+        setLoading(true); setError('')
+        try {
+          const result = await apiRequest('alerts?limit=50&offset=0', { signal })
+          if (id === seq.current) setData(result)
+        } catch (err) { if (err.name !== 'AbortError' && id === seq.current) setError(err.message) }
+        finally { if (id === seq.current) setLoading(false) }
+      }
+      useEffect(() => {
+        const controller = new AbortController()
+        loadFirst(controller.signal)
+        return () => { seq.current++; controller.abort() }
+      }, [revision])
+      async function loadMore() {
+        if (!data?.hasMore || more) return
+        setMore(true); setError('')
+        const id = seq.current
+        try {
+          const result = await apiRequest(`alerts?limit=50&offset=${data.items.length}`)
+          if (id !== seq.current) return
+          setData(previous => ({ ...result, items: previous.items.concat(result.items), hasMore: result.hasMore }))
+        } catch (err) { if (id === seq.current) setError(err.message) }
+        finally { if (id === seq.current) setMore(false) }
+      }
+      const active = data ? data.items.filter(a => a.status === 'active') : []
+      const resolved = data ? data.items.filter(a => a.status !== 'active') : []
+      return h(React.Fragment, null,
+        h('section', { className: 'cdm-card cdm-callout cdm-callout-soft' },
+          h('span', { className: 'cdm-callout-icon' }, h(SmallIcon, { name: 'alert' })),
+          h('div', null,
+            h('strong', null, '预警来自真实采样，而不是预测'),
+            h('p', null, '每次新样本保存后都会检查可用空间、使用率和短时间内的容量增长。条件持续满足时只保留一条进行中的预警，恢复正常后才标记为已恢复。预警显示在本面板中，不会另发系统通知或弹窗，因此请偶尔回来查看。'))),
+        error && !data ? h(ErrorBox, { message: error, onRetry: () => loadFirst() }) : null,
+        loading && !data ? h(Loading, { label: '正在读取预警记录…' }) : null,
+        data && data.items.length === 0 ? h(Empty, { title: '目前没有预警记录', children: '当可用空间、使用率或增长速度触及你在设置中配置的阈值时，预警会出现在这里。' }) : null,
+        active.length ? h('section', { className: 'cdm-alert-group' },
+          h('h2', { className: 'cdm-panel-title' }, `进行中的预警（${active.length}）`),
+          active.map(alert => h(AlertCard, { key: alert.id, alert }))) : null,
+        resolved.length ? h('section', { className: 'cdm-alert-group' },
+          h('h2', { className: 'cdm-panel-title' }, '预警历史'),
+          resolved.map(alert => h(AlertCard, { key: alert.id, alert })),
+          data && data.hasMore ? h('button', { type: 'button', className: 'cdm-btn', disabled: more, onClick: loadMore }, more ? '加载中…' : '加载更早的预警') : null) : null,
+        error && data ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `加载失败：${error}`) : null)
+    }
+
+    function Toggle({ checked, onChange, label, hint, disabled = false }) {
+      return h('label', { className: `cdm-toggle-row${disabled ? ' is-disabled' : ''}` },
+        h('span', { className: 'cdm-toggle-copy' }, h('strong', null, label), hint ? h('small', null, hint) : null),
+        h('span', { className: 'cdm-switch' },
+          h('input', { type: 'checkbox', role: 'switch', checked, disabled, onChange: event => onChange(event.target.checked) }),
+          h('i', { 'aria-hidden': 'true' })))
+    }
+    function Field({ id, label, hint, children }) {
+      return h('label', { className: 'cdm-field', htmlFor: id },
+        h('span', { className: 'cdm-field-label' }, label),
+        children,
+        hint ? h('small', null, hint) : null)
+    }
+
+    function SettingsPanel({ onSaved }) {
+      const [form, setForm] = useState(DEFAULT_FORM)
+      const [saved, setSaved] = useState(DEFAULT_FORM)
+      const [loading, setLoading] = useState(true)
+      const [saving, setSaving] = useState(false)
+      const [error, setError] = useState('')
+      const [message, setMessage] = useState('')
+      useEffect(() => {
+        let alive = true
+        apiRequest('preferences').then(prefs => {
+          if (!alive) return
+          const next = prefsToForm(prefs)
+          setForm(next); setSaved(next); setLoading(false)
+        }).catch(err => { if (alive) { setError(err.message); setLoading(false) } })
+        return () => { alive = false }
+      }, [])
+      function change(key, value) {
+        setForm(previous => ({ ...previous, [key]: value }))
+        setMessage('')
+      }
+      const dirty = formDirty(form, saved)
+      const activeForm = validateForm(form).value
+      const lowOff = !form.alertsEnabled || !form.lowSpaceEnabled
+      const rapidOff = !form.alertsEnabled || !form.rapidEnabled
+      async function submit(event) {
+        event.preventDefault()
+        const checked = validateForm(form)
+        if (checked.error) { setError(checked.error); setMessage(''); return }
+        setSaving(true); setError(''); setMessage('')
+        try {
+          const updated = await apiRequest('preferences', {
+            method: 'POST', body: { version: 1, ...checked.value },
+          })
+          const next = prefsToForm(updated)
+          setForm(next); setSaved(next); setMessage('设置已保存并立即生效。')
+          if (onSaved) onSaved(updated)
+        } catch (err) { setError(err.message) }
+        finally { setSaving(false) }
+      }
+      if (loading) return h(Loading, { label: '正在读取设置…' })
+      if (!activeForm && error) return h(ErrorBox, { message: error, onRetry: () => location.reload() })
+      return h('form', { className: 'cdm-settings', onSubmit: submit },
+        h('section', { className: 'cdm-card cdm-settings-group' },
+          h('div', { className: 'cdm-section-head' }, h('div', null,
+            h('h2', null, '采样与保留'),
+            h('p', null, '间隔越短越容易看出事件，但采样会更频繁。修改间隔后，下一次采样会按新间隔重新计时。'))),
+          h('div', { className: 'cdm-field-grid' },
+            h(Field, { id: 'cdm-interval', label: '自动采样间隔（秒）', hint: '30–3600 秒' },
+              h('input', { id: 'cdm-interval', type: 'number', min: 30, max: 3600, step: 1, inputMode: 'numeric', value: form.intervalSec, onChange: event => change('intervalSec', event.target.value) })),
+            h(Field, { id: 'cdm-retention', label: '容量记录保留天数', hint: '1–365 天；超出上限时优先保留最新记录' },
+              h('input', { id: 'cdm-retention', type: 'number', min: 1, max: 365, step: 1, inputMode: 'numeric', value: form.retentionDays, onChange: event => change('retentionDays', event.target.value) })))),
+        h('section', { className: 'cdm-card cdm-settings-group' },
+          h('div', { className: 'cdm-section-head' }, h('div', null,
+            h('h2', null, '采集选项'),
+            h('p', null, '关闭后不会删除已有样本；再次开启只影响后续记录。'))),
+          h(Toggle, { checked: form.paused, onChange: value => change('paused', value), label: '暂停自动采样', hint: '手动“立即采样”仍可使用；恢复后不会补采暂停期间的时间点。' }),
+          h(Toggle, { checked: form.collectProcesses, onChange: value => change('collectProcesses', value), label: '记录进程写入线索', hint: '每轮通过 PowerShell / CIM 读取进程 IO 写入计数，会增加约 1–2 秒采集时间。明细仅保留最近 7 天。' })),
+        h('section', { className: 'cdm-card cdm-settings-group' },
+          h('div', { className: 'cdm-section-head' }, h('div', null,
+            h('h2', null, '预警规则'),
+            h('p', null, '到达阈值时只在下一次采样后产生预警；预警是提醒，不会自动清理文件或结束进程。'))),
+          h(Toggle, { checked: form.alertsEnabled, onChange: value => change('alertsEnabled', value), label: '启用预警', hint: '总开关。关闭后不会再产生新预警，已有进行中的预警会随下一次采样关闭。' }),
+          h('div', { className: `cdm-rule-block${!form.alertsEnabled ? ' is-disabled' : ''}` },
+            h(Toggle, { checked: form.lowSpaceEnabled, onChange: value => change('lowSpaceEnabled', value), label: '低空间预警', hint: '可用空间或使用率任意一项触及提醒阈值时提醒；“严重”级别阈值优先级更高。', disabled: !form.alertsEnabled }),
+            h('div', { className: 'cdm-field-grid cdm-field-grid-4' },
+              h(Field, { id: 'cdm-warn-free', label: '提醒：最低可用（GiB）' }, h('input', { id: 'cdm-warn-free', type: 'number', min: '0.1', step: '0.1', disabled: lowOff, value: form.warnFreeGiB, onChange: event => change('warnFreeGiB', event.target.value) })),
+              h(Field, { id: 'cdm-warn-pct', label: '提醒：最高使用率（%）' }, h('input', { id: 'cdm-warn-pct', type: 'number', min: 1, max: 100, step: '0.1', disabled: lowOff, value: form.warnUsedPct, onChange: event => change('warnUsedPct', event.target.value) })),
+              h(Field, { id: 'cdm-crit-free', label: '严重：最低可用（GiB）' }, h('input', { id: 'cdm-crit-free', type: 'number', min: '0.1', step: '0.1', disabled: lowOff, value: form.critFreeGiB, onChange: event => change('critFreeGiB', event.target.value) })),
+              h(Field, { id: 'cdm-crit-pct', label: '严重：最高使用率（%）' }, h('input', { id: 'cdm-crit-pct', type: 'number', min: 1, max: 100, step: '0.1', disabled: lowOff, value: form.critUsedPct, onChange: event => change('critUsedPct', event.target.value) }))),
+            h('p', { className: 'cdm-rule-hint' }, '严重阈值必须比提醒阈值更严格：严重可用空间不能更大，严重使用率不能更低。'),
+            h(Toggle, { checked: form.rapidEnabled, onChange: value => change('rapidEnabled', value), label: '快速增长预警', hint: '在指定观察窗口内，已用空间增加到设定量时提醒。观察窗口内需要连续、无断点的采样。', disabled: !form.alertsEnabled }),
+            h('div', { className: 'cdm-field-grid cdm-field-grid-2' },
+              h(Field, { id: 'cdm-rapid-gib', label: '增长量阈值（GiB）' }, h('input', { id: 'cdm-rapid-gib', type: 'number', min: '0.1', step: '0.1', disabled: rapidOff, value: form.rapidGiB, onChange: event => change('rapidGiB', event.target.value) })),
+              h(Field, { id: 'cdm-rapid-window', label: '观察窗口（分钟）', hint: '5–1440 分钟' }, h('input', { id: 'cdm-rapid-window', type: 'number', min: 5, max: 1440, step: 1, disabled: rapidOff, value: form.rapidWindowMin, onChange: event => change('rapidWindowMin', event.target.value) }))))),
+        error ? h('div', { className: 'cdm-form-message cdm-form-error', role: 'alert' }, error) : null,
+        message ? h('div', { className: 'cdm-form-message cdm-form-success', role: 'status' }, message) : null,
+        h('div', { className: 'cdm-settings-actions' },
+          h('button', { type: 'submit', className: 'cdm-btn cdm-btn-primary', disabled: saving || !dirty }, saving ? '正在保存…' : '保存设置'),
+          h('button', { type: 'button', className: 'cdm-btn', disabled: saving || !dirty, onClick: () => { setForm(saved); setError(''); setMessage('') } }, '放弃更改'),
+          h('button', { type: 'button', className: 'cdm-btn cdm-btn-ghost', disabled: saving, onClick: () => { setForm(DEFAULT_FORM); setError(''); setMessage('已填入默认值，点击“保存设置”后才会生效。') } }, '恢复默认值'),
+          h('span', { className: 'cdm-muted cdm-save-note' }, dirty ? '有尚未保存的修改' : '当前显示的是已保存的设置')))
+    }
+
+    function App() {
+      const [tab, setTab] = useState('overview')
+      const [range, setRange] = useState('24h')
+      const [overview, setOverview] = useState(null)
+      const [overviewLoading, setOverviewLoading] = useState(true)
+      const [overviewBusy, setOverviewBusy] = useState(false)
+      const [overviewError, setOverviewError] = useState('')
+      const [poll, setPoll] = useState(0)
+      const [revision, setRevision] = useState(0)
+      const [sampling, setSampling] = useState(false)
+      const [notice, setNotice] = useState(null)
+      const noticeTimer = useRef(null)
+
+      useEffect(() => {
+        const controller = new AbortController()
+        let alive = true
+        setOverviewError(''); setOverviewBusy(true)
+        apiRequest(`overview?range=${range}`, { signal: controller.signal }).then(result => {
+          if (!alive) return
+          setOverview(result); setOverviewLoading(false); setOverviewBusy(false)
+        }).catch(err => {
+          if (!alive || err.name === 'AbortError') return
+          setOverviewError(err.message); setOverviewLoading(false); setOverviewBusy(false)
+        })
+        return () => { alive = false; controller.abort() }
+      }, [range, poll, revision])
+
+      useEffect(() => {
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          setPoll(value => value + 1)
+        }, REFRESH_MS)
+        const onVisibility = () => { if (document.visibilityState === 'visible') setPoll(value => value + 1) }
+        document.addEventListener('visibilitychange', onVisibility)
+        return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisibility) }
+      }, [])
+
+      useEffect(() => {
+        if (!notice) return undefined
+        clearTimeout(noticeTimer.current)
+        noticeTimer.current = setTimeout(() => setNotice(null), 7000)
+        return () => clearTimeout(noticeTimer.current)
+      }, [notice])
+
+      function flash(tone, text) { setNotice({ tone, text }) }
+      function refresh() {
+        setRevision(value => value + 1)
+        flash('info', '正在刷新数据…')
+      }
+      async function sampleNow() {
+        if (sampling) return
+        setSampling(true); setNotice(null)
+        try {
+          const result = await apiRequest('sample', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+          if (result.sampled) flash('success', `已记录新的 C 盘时间点（${formatClock(result.t)}）。`)
+          else if (result.reason === 'debounced') flash('info', `刚刚已经采样过，请 ${Math.ceil((result.retryAfterMs || 1000) / 1000)} 秒后再试。`)
+          else if (result.reason === 'busy') flash('info', '已有一次采样正在进行，稍后会自动刷新。')
+          else if (result.reason === 'paused') flash('info', '自动采样已暂停。')
+          else flash('warn', `本轮采样未完成：${result.error || result.reason || '未知原因'}`)
+          setRevision(value => value + 1)
+        } catch (err) { flash('warn', `立即采样失败：${err.message}`) }
+        finally { setSampling(false) }
+      }
+      function onSavedPreferences(preferences) {
+        setOverview(current => current ? { ...current, preferences } : current)
+        setRevision(value => value + 1)
+      }
+
+      const health = overview?.health
+      const state = healthInfo(health)
+      const activeCount = health?.activeAlertCount || 0
+      const latest = overview?.latest
+      const showRanges = tab === 'overview' || tab === 'sources'
+
+      if (!overview && overviewLoading) {
+        return h('div', { className: 'cdm-root' }, h('div', { className: 'cdm-shell' },
+          h('div', { className: 'cdm-boot' }, h('span', { className: 'cdm-boot-icon' }, h(DriveIcon, { size: 32 })),
+            h('h1', null, PRODUCT_NAME), h(Loading, { label: '正在连接本机监视器并读取容量…' }))))
+      }
+      if (!overview && overviewError) {
+        return h('div', { className: 'cdm-root' }, h('div', { className: 'cdm-shell' },
+          h('div', { className: 'cdm-boot' }, h('span', { className: 'cdm-boot-icon' }, h(DriveIcon, { size: 32 })),
+            h('h1', null, PRODUCT_NAME),
+            h(ErrorBox, { message: overviewError, onRetry: () => { setOverviewLoading(true); setRevision(value => value + 1) } }),
+            h('p', { className: 'cdm-boot-hint' }, '如果插件刚安装，请确认它已启用；首次启动时需要一点时间建立数据存储。'))))
+      }
+      if (!overview) return h('div', { className: 'cdm-root' }, h('div', { className: 'cdm-shell' }, h(Loading, {})))
+
+      return h('div', { className: 'cdm-root' },
+        h('div', { className: 'cdm-shell' },
+          h('header', { className: 'cdm-header' },
+            h('div', { className: 'cdm-brand' },
+              h('span', { className: 'cdm-brand-icon' }, h(DriveIcon, { size: 24 })),
+              h('div', null,
+                h('h1', null, PRODUCT_NAME),
+                h('p', null, '看清容量变化，找出写入线索，别等磁盘爆满才发现。'))),
+            h('div', { className: 'cdm-head-actions' },
+              h('div', { className: 'cdm-status', title: health?.lastError?.message || health?.initError || '数据来自本机采样' },
+                h(Badge, { tone: state.tone, dot: true }, state.label),
+                h('span', { className: 'cdm-status-time' }, overviewBusy ? '同步中…' : latest ? `记录于 ${formatRelative(latest.t)}` : '等待首次记录')),
+              h('button', { type: 'button', className: 'cdm-btn', onClick: refresh, disabled: overviewBusy, title: '立即从本机服务刷新数据' }, '刷新'),
+              h('button', { type: 'button', className: 'cdm-btn cdm-btn-primary', onClick: sampleNow, disabled: sampling },
+                h('span', { className: sampling ? 'cdm-btn-spinner' : 'cdm-btn-plus', 'aria-hidden': 'true' }),
+                sampling ? '正在采样…' : '立即采样'))),
+          overviewError ? h('div', { className: 'cdm-stale-warning', role: 'alert' },
+            h('span', null, `刷新失败：${overviewError}。当前显示的是上一次成功读取的数据。`),
+            h('button', { type: 'button', className: 'cdm-link-btn', onClick: refresh }, '重试')) : null,
+          notice ? h('div', { className: `cdm-notice cdm-notice-${notice.tone}`, role: 'status', 'aria-live': 'polite' },
+            h('span', null, notice.text),
+            h('button', { type: 'button', className: 'cdm-notice-close', 'aria-label': '关闭提示', onClick: () => setNotice(null) }, '×')) : null,
+          h('div', { className: 'cdm-tabbar' },
+            h('nav', { className: 'cdm-tabs', role: 'tablist', 'aria-label': `${PRODUCT_NAME}页面` },
+              TABS.map(([id, label]) => h('button', {
+                key: id, type: 'button', role: 'tab', 'aria-selected': tab === id,
+                className: `cdm-tab${tab === id ? ' is-active' : ''}`, onClick: () => setTab(id),
+              }, label, id === 'alerts' && activeCount ? h('span', { className: 'cdm-tab-count' }, activeCount) : null))),
+            showRanges ? h(RangePicker, { range, onChange: setRange }) : null),
+          tab === 'overview' ? h(Overview, { data: overview, onNavigate: setTab }) : null,
+          tab === 'sources' ? h(SourcesTab, { range, revision, preferences: overview.preferences }) : null,
+          tab === 'history' ? h(HistoryPanel, { revision }) : null,
+          tab === 'alerts' ? h(AlertsPanel, { revision }) : null,
+          tab === 'settings' ? h(SettingsPanel, { onSaved: onSavedPreferences }) : null,
+          h('footer', { className: 'cdm-footer' },
+            h('span', null, `数据由本机 DSH 插件保存 · 容量记录保留 ${overview.preferences.retentionDays} 天 · 进程线索最多保留 7 天`),
+            h('span', null, '不会上传到网络；不会自动删除文件或结束进程。'))))
+    }
+
+    // Sources needs its own authenticated request and the saved preferences.
+    function SourcesTab({ range, revision, preferences }) {
+      const [sources, setSources] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [retry, setRetry] = useState(0)
+      useEffect(() => {
+        const controller = new AbortController()
+        let alive = true
+        setError(''); setLoading(true)
+        apiRequest(`sources?range=${range}`, { signal: controller.signal }).then(result => {
+          if (alive) { setSources(result); setLoading(false) }
+        }).catch(err => {
+          if (alive && err.name !== 'AbortError') { setError(err.message); setLoading(false) }
+        })
+        return () => { alive = false; controller.abort() }
+      }, [range, revision, retry])
+      if (error && !sources) return h(ErrorBox, { message: error, onRetry: () => setRetry(value => value + 1) })
+      if (loading && !sources) return h(Loading, { label: '正在汇总进程写入线索…' })
+      return h(React.Fragment, null,
+        error ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `刷新失败：${error}。正在显示上一次数据。`) : null,
+        sources ? h(Sources, { sources, preferences }) : null)
+    }
+
+    const CSS = `
+.cdm-root{box-sizing:border-box;min-height:100%;height:100%;overflow-y:auto;padding:24px clamp(14px,2.8vw,34px) 34px;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#18202b);font-family:var(--dsh-font-family,ui-sans-serif,system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif);font-size:14px;line-height:1.5;text-align:left;--cdm-card:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-1,#f7f8fa));--cdm-text:var(--dsw-alias-label-primary,#18202b);--cdm-text2:var(--dsw-alias-label-secondary,#526071);--cdm-text3:var(--dsw-alias-label-tertiary,#7c8796);--cdm-border:var(--dsw-alias-border-l2,#e0e5eb);--cdm-border-soft:var(--dsw-alias-border-l1,#edf0f3);--cdm-brand:var(--dsw-alias-brand-primary,#3f70f4);--cdm-brand-strong:var(--dsw-alias-state-business-primary,#2f5fe0);--cdm-warn:var(--dsw-alias-state-warn-primary,#c47608);--cdm-danger:var(--dsw-alias-state-error-primary,#d54848);--cdm-ok:var(--dsw-alias-state-success-primary,#168b6b);--cdm-muted-bg:var(--dsw-alias-bg-layer-2,rgba(119,139,163,.08));--cdm-hover:var(--dsw-alias-interactive-bg-hover,rgba(115,140,180,.1));--cdm-on-brand:var(--dsw-alias-label-primary-foreground,#fff)}
+.cdm-root *,.cdm-root *::before,.cdm-root *::after{box-sizing:border-box}
+.cdm-shell{width:100%;max-width:1220px;margin:0 auto}
+.cdm-root button,.cdm-root input{font:inherit}
+.cdm-root button{cursor:pointer}
+.cdm-root button:disabled{cursor:default}
+.cdm-root button:focus-visible,.cdm-root input:focus-visible{outline:2px solid var(--cdm-brand);outline-offset:2px}
+.cdm-header{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+.cdm-brand{display:flex;align-items:center;gap:13px;min-width:0}
+.cdm-brand-icon{display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;flex:0 0 48px;border-radius:14px;background:color-mix(in srgb,var(--cdm-brand) 12%,transparent);color:var(--cdm-brand)}
+.cdm-brand h1{margin:0;font-size:23px;font-weight:720;letter-spacing:-.4px;line-height:1.25}
+.cdm-brand p{margin:4px 0 0;color:var(--cdm-text2);font-size:13px}
+.cdm-head-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.cdm-status{display:flex;align-items:center;gap:10px;margin-right:3px;white-space:nowrap}
+.cdm-status-time{color:var(--cdm-text3);font-size:12px}
+.cdm-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 6px}
+.cdm-badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:3px 9px;font-size:12px;font-weight:600;line-height:1.3;white-space:nowrap}
+.cdm-badge-neutral{color:var(--cdm-text2);background:var(--cdm-muted-bg)}
+.cdm-badge-info{color:var(--cdm-brand-strong);background:color-mix(in srgb,var(--cdm-brand) 12%,transparent)}
+.cdm-badge-ok{color:var(--cdm-ok);background:color-mix(in srgb,var(--cdm-ok) 12%,transparent)}
+.cdm-badge-warn{color:var(--cdm-warn);background:color-mix(in srgb,var(--cdm-warn) 14%,transparent)}
+.cdm-badge-danger{color:var(--cdm-danger);background:color-mix(in srgb,var(--cdm-danger) 13%,transparent)}
+.cdm-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--cdm-border);border-radius:9px;background:var(--cdm-card);color:var(--cdm-text);padding:7px 13px;font-size:13px;font-weight:600;line-height:1.35;transition:background .15s,border-color .15s,opacity .15s;min-height:34px;white-space:nowrap}
+.cdm-btn:hover:not(:disabled){background:var(--cdm-hover);border-color:var(--cdm-text3)}
+.cdm-btn:disabled{opacity:.54}
+.cdm-btn-small{padding:5px 10px;min-height:29px;font-size:12px}
+.cdm-btn-primary{background:var(--cdm-brand);border-color:var(--cdm-brand);color:var(--cdm-on-brand)}
+.cdm-btn-primary:hover:not(:disabled){background:var(--cdm-brand-strong);border-color:var(--cdm-brand-strong)}
+.cdm-btn-ghost{border-color:transparent;background:transparent;color:var(--cdm-text2)}
+.cdm-btn-plus{position:relative;display:inline-block;width:13px;height:13px}
+.cdm-btn-plus::before,.cdm-btn-plus::after{content:"";position:absolute;background:currentColor;border-radius:1px}
+.cdm-btn-plus::before{left:6px;top:1px;width:1.6px;height:11px}
+.cdm-btn-plus::after{left:1px;top:6px;width:11px;height:1.6px}
+.cdm-btn-spinner,.cdm-spinner{display:inline-block;width:13px;height:13px;flex:0 0 13px;border-radius:50%;border:2px solid color-mix(in srgb,currentColor 25%,transparent);border-top-color:currentColor;animation:cdm-spin .8s linear infinite}
+@keyframes cdm-spin{to{transform:rotate(360deg)}}
+.cdm-loading{display:flex;align-items:center;gap:9px;color:var(--cdm-text2);padding:34px 6px;justify-content:center}
+.cdm-stale-warning,.cdm-notice,.cdm-inline-error{display:flex;align-items:center;justify-content:space-between;gap:12px;border-radius:9px;padding:9px 13px;font-size:13px;margin-bottom:12px;border:1px solid transparent}
+.cdm-stale-warning,.cdm-inline-error{background:color-mix(in srgb,var(--cdm-warn) 10%,transparent);border-color:color-mix(in srgb,var(--cdm-warn) 30%,transparent);color:var(--cdm-text)}
+.cdm-notice-info{background:color-mix(in srgb,var(--cdm-brand) 9%,transparent);border-color:color-mix(in srgb,var(--cdm-brand) 25%,transparent)}
+.cdm-notice-success{background:color-mix(in srgb,var(--cdm-ok) 10%,transparent);border-color:color-mix(in srgb,var(--cdm-ok) 28%,transparent)}
+.cdm-notice-warn{background:color-mix(in srgb,var(--cdm-warn) 10%,transparent);border-color:color-mix(in srgb,var(--cdm-warn) 28%,transparent)}
+.cdm-notice-close{border:0;background:transparent;color:var(--cdm-text2);font-size:20px;line-height:1;padding:0 3px}
+.cdm-link-btn{border:0;background:transparent;color:var(--cdm-brand);font-size:13px;font-weight:600;padding:4px}
+.cdm-link-btn:hover{text-decoration:underline}
+.cdm-tabbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:17px}
+.cdm-tabs{display:flex;align-items:center;gap:3px;border-bottom:1px solid var(--cdm-border);padding-bottom:0;max-width:100%;overflow-x:auto}
+.cdm-tab{position:relative;border:0;background:transparent;color:var(--cdm-text2);padding:8px 12px 11px;font-size:14px;font-weight:600;white-space:nowrap;display:inline-flex;gap:6px;align-items:center}
+.cdm-tab:first-child{padding-left:4px}
+.cdm-tab:hover{color:var(--cdm-text)}
+.cdm-tab.is-active{color:var(--cdm-brand)}
+.cdm-tab.is-active::after{content:"";position:absolute;left:8px;right:8px;bottom:-1px;height:2px;border-radius:2px;background:var(--cdm-brand)}
+.cdm-tab-count{background:var(--cdm-danger);color:#fff;border-radius:999px;font-size:10px;line-height:1.55;min-width:17px;padding:0 5px;text-align:center}
+.cdm-range{display:flex;align-items:center;gap:3px;background:var(--cdm-muted-bg);border-radius:9px;padding:3px;max-width:100%;overflow-x:auto}
+.cdm-range-label{font-size:11px;color:var(--cdm-text3);padding:0 5px;white-space:nowrap}
+.cdm-range-btn{border:0;border-radius:7px;background:transparent;color:var(--cdm-text2);font-size:12px;font-weight:600;padding:5px 8px;white-space:nowrap}
+.cdm-range-btn:hover{color:var(--cdm-text)}
+.cdm-range-btn.is-active{background:var(--cdm-card);color:var(--cdm-brand);box-shadow:0 1px 3px rgba(15,30,50,.1)}
+.cdm-card{background:var(--cdm-card);border:1px solid var(--cdm-border);border-radius:15px;padding:20px;box-shadow:0 1px 2px rgba(15,30,50,.025)}
+.cdm-hero{display:grid;grid-template-columns:minmax(0,1.03fr) minmax(270px,.97fr);gap:24px;align-items:center;padding:24px;margin-bottom:16px}
+.cdm-hero-main{display:flex;align-items:center;gap:22px;min-width:0}
+.cdm-gauge{position:relative;width:160px;height:160px;flex:0 0 160px;color:var(--cdm-brand)}
+.cdm-gauge-warn{color:var(--cdm-warn)}
+.cdm-gauge-danger{color:var(--cdm-danger)}
+.cdm-gauge svg{display:block;width:160px;height:160px}
+.cdm-gauge-track{fill:none;stroke:color-mix(in srgb,currentColor 13%,transparent);stroke-width:11}
+.cdm-gauge-fill{fill:none;stroke:currentColor;stroke-width:11;stroke-linecap:round;transition:stroke-dashoffset .5s ease}
+.cdm-gauge-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--cdm-text)}
+.cdm-gauge-center strong{font-size:27px;line-height:1.15;font-weight:750;letter-spacing:-.8px}
+.cdm-gauge-center span{font-size:12px;color:var(--cdm-text3);margin-top:4px}
+.cdm-hero-copy{min-width:0}
+.cdm-eyebrow{font-size:12px;color:var(--cdm-text3);font-weight:600;letter-spacing:.3px}
+.cdm-used-line{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:4px}
+.cdm-used-line strong{font-size:clamp(24px,3vw,35px);font-weight:740;letter-spacing:-1px;line-height:1.2;white-space:nowrap}
+.cdm-used-line span{font-size:13px;color:var(--cdm-text2)}
+.cdm-free-line{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:7px;color:var(--cdm-text2);font-size:13px}
+.cdm-free-line span{display:inline-flex;align-items:center;gap:5px}
+.cdm-free-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--cdm-ok)}
+.cdm-hero-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:13px}
+.cdm-hero-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding-left:22px;border-left:1px solid var(--cdm-border)}
+.cdm-mini{background:var(--cdm-muted-bg);border-radius:10px;padding:11px 11px 10px;min-width:0}
+.cdm-mini span,.cdm-mini small{display:block;font-size:11px;color:var(--cdm-text3)}
+.cdm-mini strong{display:block;font-size:15px;font-weight:680;margin:4px 0 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cdm-mini small{line-height:1.45}
+.cdm-mini strong.is-up,.cdm-up{color:var(--cdm-danger)}
+.cdm-down{color:var(--cdm-ok)}
+.cdm-alert-stack{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}
+.cdm-alert-action{display:block;width:100%;text-align:left;border:0;padding:0;background:transparent;border-radius:12px}
+.cdm-alert-summary{display:flex;align-items:center;gap:11px;padding:12px 15px;border-radius:12px;border:1px solid;background:var(--cdm-card);transition:box-shadow .15s}
+.cdm-alert-action:hover .cdm-alert-summary{box-shadow:0 3px 10px rgba(15,30,50,.08)}
+.cdm-alert-warning{border-color:color-mix(in srgb,var(--cdm-warn) 35%,var(--cdm-border));background:color-mix(in srgb,var(--cdm-warn) 7%,var(--cdm-card))}
+.cdm-alert-critical{border-color:color-mix(in srgb,var(--cdm-danger) 38%,var(--cdm-border));background:color-mix(in srgb,var(--cdm-danger) 7%,var(--cdm-card))}
+.cdm-alert-icon{display:inline-flex;color:var(--cdm-warn);flex:0 0 auto}
+.cdm-alert-critical .cdm-alert-icon,.cdm-alert-card-critical .cdm-alert-icon{color:var(--cdm-danger)}
+.cdm-alert-copy{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.cdm-alert-copy strong{font-size:13px}
+.cdm-alert-copy span{font-size:12px;color:var(--cdm-text2)}
+.cdm-alert-since{font-size:11px;color:var(--cdm-text3);white-space:nowrap}
+.cdm-section{margin-bottom:16px}
+.cdm-section-head{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:14px}
+.cdm-section-head h2,.cdm-panel-title{margin:0;font-size:16px;font-weight:700;letter-spacing:-.1px}
+.cdm-section-head p,.cdm-panel-subtitle{margin:4px 0 0;color:var(--cdm-text2);font-size:12.5px;line-height:1.55;max-width:700px}
+.cdm-muted{color:var(--cdm-text3);font-size:12px}
+.cdm-chart-wrap{position:relative;margin:2px 0 15px}
+.cdm-chart-svg{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y}
+.cdm-chart-grid{stroke:var(--cdm-border-soft);stroke-width:1;stroke-dasharray:3 4}
+.cdm-chart-tick{fill:var(--cdm-text3);font-size:11px;font-family:inherit}
+.cdm-chart-line{fill:none;stroke:var(--cdm-brand);stroke-width:2.35;stroke-linejoin:round;stroke-linecap:round}
+.cdm-chart-range{stroke:var(--cdm-brand);stroke-width:1.3;opacity:.28}
+.cdm-chart-dot{fill:var(--cdm-brand);stroke:var(--cdm-card);stroke-width:1.5}
+.cdm-chart-gap{fill:var(--cdm-warn);stroke:var(--cdm-card);stroke-width:1.5}
+.cdm-chart-cursor{stroke:var(--cdm-text3);stroke-width:1;stroke-dasharray:4 3}
+.cdm-chart-hoverdot{fill:var(--cdm-brand);stroke:var(--cdm-card);stroke-width:2}
+.cdm-chart-tip{position:absolute;top:5px;min-width:198px;max-width:232px;padding:10px 12px;border-radius:10px;border:1px solid var(--cdm-border);background:var(--dsw-alias-bg-layer-3,var(--cdm-card));box-shadow:0 5px 20px rgba(15,30,50,.14);pointer-events:none;font-size:12px;z-index:2}
+.cdm-chart-tip strong{display:block;font-size:11px;color:var(--cdm-text3);font-weight:500;margin-bottom:5px}
+.cdm-chart-tip div{display:flex;justify-content:space-between;align-items:center;margin:2px 0}
+.cdm-chart-tip b{font-weight:650}
+.cdm-chart-tip small{display:block;border-top:1px solid var(--cdm-border-soft);margin-top:6px;padding-top:5px;color:var(--cdm-text3);line-height:1.5}
+.cdm-chart-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:var(--cdm-text3);font-size:11.5px;margin-top:-3px}
+.cdm-chart-legend span{display:inline-flex;align-items:center;gap:5px}
+.cdm-legend-line{display:inline-block;width:16px;height:2px;border-radius:2px;background:var(--cdm-brand)}
+.cdm-legend-gap{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--cdm-warn)}
+.cdm-chart-hint{margin-left:auto}
+.cdm-stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px;border-top:1px solid var(--cdm-border-soft);padding-top:16px}
+.cdm-stat{background:var(--cdm-muted-bg);border-radius:10px;padding:11px 12px;min-width:0}
+.cdm-stat-label{display:block;font-size:11.5px;color:var(--cdm-text3)}
+.cdm-stat-value{display:block;font-size:16px;font-weight:680;letter-spacing:-.2px;margin:4px 0 3px;line-height:1.35;overflow-wrap:anywhere}
+.cdm-stat-value.is-up{color:var(--cdm-danger)}
+.cdm-stat small{display:block;font-size:11px;line-height:1.5;color:var(--cdm-text3)}
+.cdm-waiting-note{display:flex;align-items:center;gap:10px;border:1px dashed var(--cdm-border);border-radius:12px;padding:14px 17px;color:var(--cdm-text2);margin-bottom:16px}
+.cdm-waiting-note p{margin:0;font-size:13px}
+.cdm-callout{display:flex;gap:12px;align-items:flex-start;margin-bottom:14px;padding:15px 18px}
+.cdm-callout-soft{background:color-mix(in srgb,var(--cdm-brand) 4%,var(--cdm-card))}
+.cdm-callout-icon{display:inline-flex;color:var(--cdm-brand);flex:0 0 auto;margin-top:1px}
+.cdm-callout strong{display:block;font-size:13px;margin-bottom:2px}
+.cdm-callout p{margin:0;font-size:12.5px;line-height:1.65;color:var(--cdm-text2);max-width:900px}
+.cdm-inline-meta{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 2px 13px;color:var(--cdm-text3);font-size:11.5px}
+.cdm-note-stack{display:flex;flex-direction:column;gap:7px;margin-bottom:14px}
+.cdm-inline-note{display:flex;gap:7px;align-items:flex-start;color:var(--cdm-text2);font-size:12.5px;line-height:1.5;padding:8px 11px;border-radius:8px;background:var(--cdm-muted-bg)}
+.cdm-inline-note svg{flex:0 0 auto;margin-top:2px;color:var(--cdm-text3)}
+.cdm-table-card{padding:8px 0 0;overflow:hidden}
+.cdm-table-wrap{overflow-x:auto}
+.cdm-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:720px}
+.cdm-table th{font-size:11px;font-weight:600;color:var(--cdm-text3);text-align:left;padding:9px 17px;border-bottom:1px solid var(--cdm-border);white-space:nowrap}
+.cdm-table td{padding:11px 17px;border-bottom:1px solid var(--cdm-border-soft);vertical-align:middle;white-space:nowrap}
+.cdm-table tbody tr:last-child td{border-bottom:0}
+.cdm-table tbody tr:hover{background:color-mix(in srgb,var(--cdm-hover) 65%,transparent)}
+.cdm-table .cdm-up{font-weight:650}
+.cdm-rank-col{width:54px;text-align:center!important}
+.cdm-count-col{width:82px}
+.cdm-activity-col{min-width:190px}
+.cdm-rank{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;width:24px;height:24px;background:var(--cdm-muted-bg);color:var(--cdm-text2);font-size:11.5px;font-weight:650}
+.cdm-rank.is-top{background:color-mix(in srgb,var(--cdm-brand) 13%,transparent);color:var(--cdm-brand-strong)}
+.cdm-source-name{font-size:13px;font-weight:650;white-space:normal;overflow-wrap:anywhere;max-width:420px}
+.cdm-source-sub,.cdm-source-path{font-size:11px;color:var(--cdm-text3);overflow:hidden;text-overflow:ellipsis;max-width:430px}
+.cdm-source-sub{margin-top:1px}
+.cdm-source-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:10.5px;margin-top:3px;white-space:nowrap!important}
+.cdm-activity-bar{height:4px;border-radius:4px;background:var(--cdm-muted-bg);margin-top:5px;overflow:hidden;min-width:120px}
+.cdm-activity-bar i{display:block;height:100%;border-radius:4px;background:var(--cdm-brand);opacity:.7}
+.cdm-table-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 17px;border-top:1px solid var(--cdm-border-soft)}
+.cdm-list-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:14px}
+.cdm-check{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--cdm-text2);white-space:nowrap}
+.cdm-check input{accent-color:var(--cdm-brand);width:15px;height:15px;margin:0}
+.cdm-check-inline{padding-bottom:5px}
+.cdm-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;border:1px dashed var(--cdm-border);border-radius:14px;padding:38px 20px;margin-bottom:14px;color:var(--cdm-text2)}
+.cdm-empty strong{font-size:14px;color:var(--cdm-text)}
+.cdm-empty p{max-width:440px;margin:6px 0 0;font-size:12.5px;line-height:1.65}
+.cdm-error-box{display:flex;align-items:center;gap:12px;padding:14px 15px;margin-bottom:14px;border:1px solid color-mix(in srgb,var(--cdm-danger) 32%,var(--cdm-border));background:color-mix(in srgb,var(--cdm-danger) 6%,var(--cdm-card));border-radius:12px}
+.cdm-error-mark{display:inline-flex;align-items:center;justify-content:center;width:25px;height:25px;flex:0 0 25px;border-radius:50%;background:var(--cdm-danger);color:#fff;font-weight:700;font-size:14px}
+.cdm-error-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.cdm-error-copy strong{font-size:13px}
+.cdm-error-copy span{font-size:12px;color:var(--cdm-text2);overflow-wrap:anywhere}
+.cdm-alert-group{margin-bottom:19px}
+.cdm-alert-group>.cdm-panel-title{margin:0 1px 9px}
+.cdm-alert-card{margin-bottom:9px;padding:15px 17px}
+.cdm-alert-card.is-active{border-left:3px solid var(--cdm-warn)}
+.cdm-alert-card-critical.is-active{border-left-color:var(--cdm-danger)}
+.cdm-alert-card-head{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap}
+.cdm-alert-card-title{display:flex;gap:10px;align-items:flex-start;min-width:0}
+.cdm-alert-card-title h3{margin:0;font-size:14px;font-weight:680;line-height:1.4}
+.cdm-alert-card-title p{margin:3px 0 0;font-size:12px;color:var(--cdm-text2)}
+.cdm-alert-badges{display:flex;gap:5px;flex-wrap:wrap}
+.cdm-alert-facts{display:flex;flex-wrap:wrap;gap:5px 16px;border-top:1px solid var(--cdm-border-soft);margin-top:11px;padding-top:9px;font-size:11.5px;color:var(--cdm-text3)}
+.cdm-alert-resolution{font-size:11.5px;color:var(--cdm-text3);margin-top:7px}
+.cdm-alert-card.is-active .cdm-alert-card-head{flex-wrap:wrap}
+.cdm-settings{display:flex;flex-direction:column;gap:13px;padding-bottom:80px;position:relative}
+.cdm-settings-group{margin:0}
+.cdm-field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px;margin-top:13px}
+.cdm-field-grid-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.cdm-field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.cdm-field-label{font-size:12px;color:var(--cdm-text2);font-weight:600}
+.cdm-field input[type=number]{width:100%;min-width:0;border:1px solid var(--cdm-border);border-radius:8px;padding:7px 9px;background:var(--dsw-alias-bg-base,var(--cdm-card));color:var(--cdm-text);font-size:13px;line-height:1.4}
+.cdm-field input[type=number]:disabled{opacity:.45}
+.cdm-field small{font-size:11px;color:var(--cdm-text3);line-height:1.45}
+.cdm-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:11px 0;border-bottom:1px solid var(--cdm-border-soft);cursor:pointer}
+.cdm-toggle-row:last-child{border-bottom:0}
+.cdm-toggle-row.is-disabled{cursor:default}
+.cdm-toggle-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cdm-toggle-copy strong{font-size:13px;font-weight:620}
+.cdm-toggle-copy small{font-size:11.5px;color:var(--cdm-text3);line-height:1.55;max-width:700px}
+.cdm-switch{position:relative;width:37px;height:21px;flex:0 0 37px;display:inline-block}
+.cdm-switch input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1}
+.cdm-switch input:disabled{cursor:default}
+.cdm-switch i{position:absolute;inset:0;border-radius:999px;background:var(--cdm-muted-bg);border:1px solid var(--cdm-border);transition:background .15s}
+.cdm-switch i::after{content:"";position:absolute;left:2px;top:2px;width:15px;height:15px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,30,50,.25);transition:transform .15s}
+.cdm-switch input:checked+i{background:var(--cdm-brand);border-color:var(--cdm-brand)}
+.cdm-switch input:checked+i::after{transform:translateX(16px)}
+.cdm-switch input:focus-visible+i{outline:2px solid var(--cdm-brand);outline-offset:2px}
+.cdm-switch input:disabled+i{opacity:.42}
+.cdm-rule-block{border-top:1px solid var(--cdm-border-soft);margin-top:2px}
+.cdm-rule-block.is-disabled>.cdm-toggle-row{opacity:.62}
+.cdm-rule-hint{font-size:11.5px;color:var(--cdm-text3);margin:8px 0 0;line-height:1.6}
+.cdm-form-message{border-radius:9px;padding:9px 13px;font-size:13px}
+.cdm-form-error{background:color-mix(in srgb,var(--cdm-danger) 8%,transparent);border:1px solid color-mix(in srgb,var(--cdm-danger) 28%,transparent)}
+.cdm-form-success{background:color-mix(in srgb,var(--cdm-ok) 9%,transparent);border:1px solid color-mix(in srgb,var(--cdm-ok) 25%,transparent)}
+.cdm-settings-actions{position:sticky;bottom:-34px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;background:var(--dsw-alias-bg-base,#fff);padding:12px 0 2px;margin-top:2px;z-index:1}
+.cdm-save-note{margin-left:4px}
+.cdm-footer{display:flex;justify-content:space-between;gap:9px 18px;flex-wrap:wrap;margin-top:22px;padding-top:12px;border-top:1px solid var(--cdm-border-soft);color:var(--cdm-text3);font-size:11px;line-height:1.6}
+.cdm-boot{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;min-height:65vh;padding:30px}
+.cdm-boot-icon{display:inline-flex;align-items:center;justify-content:center;width:64px;height:64px;border-radius:19px;background:color-mix(in srgb,var(--cdm-brand) 12%,transparent);color:var(--cdm-brand)}
+.cdm-boot h1{font-size:22px;margin:15px 0 0}
+.cdm-boot .cdm-loading{padding:16px 6px}
+.cdm-boot-hint{font-size:12px;color:var(--cdm-text3);max-width:430px;margin:6px 0 0;line-height:1.7}
+.cdm-mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px}
+.cdm-table td:first-child{white-space:nowrap}
+@media(max-width:980px){.cdm-hero{grid-template-columns:1fr}.cdm-hero-metrics{padding-left:0;border-left:0;padding-top:2px}.cdm-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cdm-field-grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:610px){.cdm-root{padding:15px 12px 26px}.cdm-hero-main{gap:12px}.cdm-gauge,.cdm-gauge svg{width:120px;height:120px;flex-basis:120px}.cdm-hero-metrics{grid-template-columns:1fr}.cdm-mini{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:9px}.cdm-mini span,.cdm-mini small{grid-column:1}.cdm-mini strong{grid-column:2;grid-row:1 / span 2;margin:0}.cdm-brand h1{font-size:20px}.cdm-head-actions{width:100%}.cdm-status{width:100%;margin-bottom:3px}.cdm-field-grid,.cdm-field-grid-4{grid-template-columns:1fr}.cdm-section-head{flex-direction:column;gap:4px}.cdm-chart-hint{display:none!important}.cdm-settings-actions{bottom:-25px}.cdm-hero{padding:15px}.cdm-card{padding:15px}.cdm-used-line strong{font-size:25px}.cdm-free-line{gap:6px}}
+@media(prefers-reduced-motion:reduce){.cdm-btn,.cdm-gauge-fill,.cdm-switch i,.cdm-switch i::after{transition:none}.cdm-spinner,.cdm-btn-spinner{animation-duration:2s}}
+`
+
+    function apply(ctx) {
+      let style = typeof document === 'undefined' ? null : document.getElementById('c-drive-monitor-style')
+      let ownsStyle = false
+      if (typeof document !== 'undefined' && !style) {
+        style = document.createElement('style')
+        style.id = 'c-drive-monitor-style'
+        style.textContent = CSS
+        document.head.appendChild(style)
+        ownsStyle = true
+      }
+      ctx.effect(() => {
+        const offPanel = ctx.slots.register({
+          name: 'main', key: PANEL_ID, locale: PANEL_ID,
+        }, () => h(App))
+        const offRow = ctx.slots.register({
+          name: 'sidebar.panellist', id: PANEL_ID, order: 24, locale: PANEL_ID,
+          label: () => PRODUCT_NAME,
+        }, owner => h('span', { 'aria-hidden': 'true', style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center' } },
+          h(DriveIcon, { size: (owner && owner.size) || 18 })))
+        return () => {
+          try { offPanel && offPanel() } catch {}
+          try { offRow && offRow() } catch {}
+          if (ownsStyle && style && style.parentNode) style.parentNode.removeChild(style)
+        }
+      }, 'c-drive-monitor: sidebar panel and styles')
+    }
+
+    return { name: PANEL_ID, inject: ['slots'], apply }
+  },
+})

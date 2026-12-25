@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="C: drive monitor">
+  <rect x="4" y="7" width="24" height="18" rx="5" fill="none" stroke="#4b7bec" stroke-width="2.4"/>
+  <path d="M4 15h24" stroke="#4b7bec" stroke-width="2.4"/>
+  <circle cx="22" cy="20" r="2" fill="#4b7bec"/>
+  <path d="M8 11h7" stroke="#4b7bec" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,63 @@
+{
+  "name": "c-drive-monitor",
+  "version": "1.0.0",
+  "description": "Monitor C: drive capacity, history, storage growth, and process write clues inside DeepSeek Harness.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/rainbow1061/c-drive-monitor#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rainbow1061/c-drive-monitor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rainbow1061/c-drive-monitor/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "disk-space",
+    "c-drive",
+    "windows",
+    "monitoring"
+  ],
+  "main": "src/host/index.js",
+  "exports": {
+    ".": "./src/host/index.js",
+    "./client": "./src/client/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./assets/icon.svg"
+  },
+  "files": [
+    "src",
+    "locale",
+    "assets",
+    "docs",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "zod": "4.6.6"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

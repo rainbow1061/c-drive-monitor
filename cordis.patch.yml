@@ -1,0 +1,4 @@
+# c-drive-monitor bundle patch: one host plugin row over the active profile.
+- insert:
+    - id: c-drive-monitor
+      name: c-drive-monitor
