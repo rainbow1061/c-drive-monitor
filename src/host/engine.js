@@ -160,6 +160,32 @@ export function summarizeTrend(samples, { start, end, intervalSec = 60 }) {
   }
 }
 
+/**
+ * The day is a local calendar day, not a rolling 24-hour window. The first
+ * sample is only a baseline: claiming "no change" before a second reading
+ * exists would hide that today's comparison has not started yet.
+ */
+export function summarizeTodayChange(samplesInput, now) {
+  const today = new Date(now)
+  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
+  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime()
+  const samples = sortSamples(samplesInput).filter(sample => sample.t >= start && sample.t < end)
+  const first = samples[0]
+  const last = samples[samples.length - 1]
+  if (!first) {
+    return {
+      state: 'no_samples', delta: null, baselineAt: null, baselineUsed: null,
+      latestAt: null, latestUsed: null, sampleCount: 0,
+    }
+  }
+  return {
+    state: samples.length > 1 ? 'ready' : 'baseline',
+    delta: samples.length > 1 ? last.used - first.used : null,
+    baselineAt: first.t, baselineUsed: first.used, latestAt: last.t,
+    latestUsed: last.used, sampleCount: samples.length,
+  }
+}
+
 export function buildOverview(samples, { range, now, intervalSec = 60 }) {
   const picked = selectRange(samples, range, now)
   const stats = summarizeTrend(picked.selected, {

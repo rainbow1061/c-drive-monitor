@@ -5,6 +5,7 @@ import {
 } from './schema.js'
 import {
   aggregateProcesses, alertsPage, buildOverview, evaluateAlerts, historyPage, isGap, selectRange,
+  summarizeTodayChange,
 } from './engine.js'
 import { createSystemSampler } from './sampler.js'
 
@@ -418,6 +419,7 @@ export class MonitorService {
       health: this.health(),
       latest: latest ? clone(this._publicSample(latest, now)) : null,
       latestDelta,
+      todayChange: summarizeTodayChange(this.samples, now),
       stats: view.stats,
       points: view.points,
       activeAlerts: alertsPage(this.alerts.filter(a => a.status === 'active'), { limit: 10 }).items,

@@ -363,6 +363,17 @@ window.__ModuleLoader__.load({
       const severity = active.some(a => a.severity === 'critical') ? 'danger' : active.some(a => a.severity === 'warning') ? 'warn' : 'normal'
       const pct = latest ? latest.used / latest.total * 100 : 0
       const delta = data.latestDelta
+      const deltaState = delta === null || delta === undefined ? '' : delta > 0 ? 'is-up' : delta < 0 ? 'is-down' : ''
+      const today = data.todayChange
+      const todayHasDelta = today?.state === 'ready'
+      const todayNote = !today ? '正在读取今日变化'
+        : today.state === 'ready' ? `较今日首次采样 ${formatClock(today.baselineAt)}`
+          : today.state === 'baseline' ? `今日首次采样 ${formatClock(today.baselineAt)} · 等待下一条`
+            : '今天还没有采样'
+      const todayTitle = !today ? '正在读取今日变化'
+        : todayHasDelta ? `较今日首次采样 ${formatDateTime(today.baselineAt, true)} 的已用空间净变化`
+          : today.state === 'baseline' ? `今日首次采样 ${formatDateTime(today.baselineAt, true)}，等待第二条采样计算变化`
+            : '今天还没有采样，不沿用昨天的变化'
       return h(React.Fragment, null,
         h('section', { className: 'cdm-card cdm-hero', 'aria-label': 'C 盘当前容量' },
           h('div', { className: 'cdm-hero-main' },
@@ -381,9 +392,18 @@ window.__ModuleLoader__.load({
                 prefs.alertsEnabled ? null : h(Badge, { tone: 'warn' }, '预警已关闭')) : null)),
           h('div', { className: 'cdm-hero-metrics' },
             h('div', { className: 'cdm-mini' },
-              h('span', null, '较上次采样'),
-              h('strong', { className: delta === null || delta === undefined ? '' : delta > 0 ? 'is-up' : '' }, delta === null || delta === undefined ? '—' : signedBytes(delta)),
-              h('small', null, delta === null || delta === undefined ? '至少需要两个时间点' : delta > 0 ? '已用空间增加' : delta < 0 ? '已用空间减少' : '没有变化')),
+              h('span', null, '今日变化'),
+              h('strong', {
+                className: todayHasDelta ? today.delta > 0 ? 'is-up' : today.delta < 0 ? 'is-down' : '' : '',
+                title: todayTitle,
+              }, todayHasDelta ? signedBytes(today.delta) : '—'),
+              h('small', null, todayNote),
+              h('small', { className: 'cdm-mini-compare' },
+                '较上次采样 ',
+                h('b', {
+                  className: deltaState,
+                  title: deltaState ? '最新采样与上一条原始采样的已用空间之差，不受当前统计范围影响' : latest ? '至少需要两个时间点' : '尚无对比数据',
+                }, deltaState ? signedBytes(delta) : '—'))),
             h('div', { className: 'cdm-mini' },
               h('span', null, '最近记录'),
               h('strong', null, latest ? formatClock(latest.t) : '—'),
@@ -926,7 +946,7 @@ window.__ModuleLoader__.load({
 .cdm-range-btn:hover{color:var(--cdm-text)}
 .cdm-range-btn.is-active{background:var(--cdm-card);color:var(--cdm-brand);box-shadow:0 1px 3px rgba(15,30,50,.1)}
 .cdm-card{background:var(--cdm-card);border:1px solid var(--cdm-border);border-radius:15px;padding:20px;box-shadow:0 1px 2px rgba(15,30,50,.025)}
-.cdm-hero{display:grid;grid-template-columns:minmax(0,1.03fr) minmax(270px,.97fr);gap:24px;align-items:center;padding:24px;margin-bottom:16px}
+.cdm-hero{display:grid;grid-template-columns:minmax(0,1.03fr) minmax(270px,.97fr);gap:12px 24px;align-items:center;padding:24px;margin-bottom:16px}
 .cdm-hero-main{display:flex;align-items:center;gap:22px;min-width:0}
 .cdm-gauge{position:relative;width:160px;height:160px;flex:0 0 160px;color:var(--cdm-brand)}
 .cdm-gauge-warn{color:var(--cdm-warn)}
@@ -952,7 +972,12 @@ window.__ModuleLoader__.load({
 .cdm-mini strong{display:block;font-size:15px;font-weight:680;margin:4px 0 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cdm-mini small{line-height:1.45}
 .cdm-mini strong.is-up,.cdm-up{color:var(--cdm-danger)}
+.cdm-mini strong.is-down{color:var(--cdm-ok)}
 .cdm-down{color:var(--cdm-ok)}
+.cdm-mini small.cdm-mini-compare{margin-top:1px;color:var(--cdm-text2)}
+.cdm-mini-compare b{font-weight:650;white-space:nowrap}
+.cdm-mini-compare b.is-up{color:var(--cdm-danger)}
+.cdm-mini-compare b.is-down{color:var(--cdm-ok)}
 .cdm-alert-stack{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}
 .cdm-alert-action{display:block;width:100%;text-align:left;border:0;padding:0;background:transparent;border-radius:12px}
 .cdm-alert-summary{display:flex;align-items:center;gap:11px;padding:12px 15px;border-radius:12px;border:1px solid;background:var(--cdm-card);transition:box-shadow .15s}

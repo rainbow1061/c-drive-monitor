@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   aggregateProcesses, alertsPage, buildOverview, downsampleTrend, evaluateAlerts,
-  historyPage, isGap, rapidDelta, summarizeTrend,
+  historyPage, isGap, rapidDelta, summarizeTodayChange, summarizeTrend,
 } from '../src/host/engine.js'
 import { GIB, HOUR, MINUTE, defaultPreferences, initialRuntime } from '../src/host/schema.js'
 
@@ -49,6 +49,53 @@ test('trend statistics exclude gaps from rate and maximum single increase', () =
   const expectedRate = (0.012 * GIB) / (13 * MINUTE) * HOUR
   assert.ok(Math.abs(stats.avgNetBytesPerHour - expectedRate) < Math.abs(expectedRate) * 1e-5)
   assert.ok(stats.etaHours > 0)
+})
+
+test('today change uses the local calendar day and waits for a second sample', () => {
+  const now = new Date(2026, 11, 25, 15, 0, 0).getTime()
+  const midnight = new Date(2026, 11, 25).getTime()
+  const nextMidnight = new Date(2026, 11, 26).getTime()
+  const up = summarizeTodayChange([
+    s('future', nextMidnight, 99),
+    s('second', midnight + 10 * MINUTE, 31.5),
+    s('yesterday', midnight - 1000, 20),
+    s('first', midnight, 30),
+  ], now)
+  assert.deepEqual(up, {
+    state: 'ready', delta: 1.5 * GIB, baselineAt: midnight, baselineUsed: 30 * GIB,
+    latestAt: midnight + 10 * MINUTE, latestUsed: 31.5 * GIB, sampleCount: 2,
+  })
+
+  const down = summarizeTodayChange([s('a', midnight, 30), s('b', midnight + MINUTE, 29)], now)
+  assert.equal(down.delta, -GIB)
+  const flat = summarizeTodayChange([s('a', midnight, 30), s('b', midnight + MINUTE, 30)], now)
+  assert.equal(flat.delta, 0)
+})
+
+test('today change does not carry across midnight or invent a comparison from one sample', () => {
+  const midnight = new Date(2026, 11, 25).getTime()
+  const nextMidnight = new Date(2026, 11, 26).getTime()
+  const noToday = summarizeTodayChange([s('yesterday', midnight - MINUTE, 30)], midnight)
+  assert.equal(noToday.state, 'no_samples')
+  assert.equal(noToday.delta, null)
+  assert.equal(noToday.sampleCount, 0)
+
+  const waiting = summarizeTodayChange([
+    s('yesterday', midnight - MINUTE, 30), s('first', nextMidnight, 40),
+  ], nextMidnight + MINUTE)
+  assert.equal(waiting.state, 'baseline')
+  assert.equal(waiting.delta, null)
+  assert.equal(waiting.baselineUsed, 40 * GIB)
+  assert.equal(waiting.sampleCount, 1)
+
+  const ready = summarizeTodayChange([
+    s('yesterday', nextMidnight - MINUTE, 30),
+    s('today-first', nextMidnight + MINUTE, 40),
+    s('today-second', nextMidnight + 2 * MINUTE, 41),
+  ], nextMidnight + 3 * MINUTE)
+  assert.equal(ready.state, 'ready')
+  assert.equal(ready.delta, GIB)
+  assert.equal(ready.baselineAt, nextMidnight + MINUTE)
 })
 
 test('estimated exhaustion requires enough uninterrupted observation and a positive rate', () => {

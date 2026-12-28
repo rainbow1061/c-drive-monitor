@@ -55,3 +55,9 @@ test('the browser entry registers the visible sidebar label as C盘监控', () =
   assert.doesNotMatch(source, /C 盘空间监视|C盘监视|label: \(\) => 'C 盘空间'/)
   for (const cleanup of cleanups.reverse()) cleanup()
 })
+
+test('overview places the previous-sample delta under the today baseline note without direction wording', () => {
+  const source = readFileSync(join(ROOT, 'src', 'client', 'index.js'), 'utf8')
+  assert.match(source, /h\('small', null, todayNote\),\s*h\('small', \{ className: 'cdm-mini-compare' \},\s*'较上次采样 ',\s*h\('b'/)
+  assert.doesNotMatch(source, /cdm-hero-previous|已用空间减少|已用空间增加'/)
+})
