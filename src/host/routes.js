@@ -1,4 +1,5 @@
-import { MonitorService, ServiceError } from './service.js'
+import { MonitorService } from './service.js'
+import { ServiceError } from './errors.js'
 
 // One exact route per path: the host registry keys routes by path, not by
 // method, so GET and POST for the same resource share one registration.
@@ -36,6 +37,25 @@ function decode(value) {
   if (value === null) return null
   if (value.length > 96 || /[\u0000-\u001f]/.test(value)) {
     throw new ServiceError('invalid-query', '游标格式无效')
+  }
+  return value
+}
+
+async function body(request) {
+  try {
+    const value = await request.json()
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('not an object')
+    }
+    return value
+  } catch {
+    throw new ServiceError('invalid-json', '请求正文必须是一个有效的 JSON 对象')
+  }
+}
+
+function idFrom(value) {
+  if (typeof value !== 'string' || !value || value.length > 96 || /[\u0000-\u001f]/.test(value)) {
+    throw new ServiceError('invalid-request', '缺少有效的记录 id')
   }
   return value
 }
@@ -100,6 +120,42 @@ export function registerRoutes(ctx, service, {
       return service.updatePreferences(patch)
     })
     add('/sample', ['POST'], async () => ({ ok: true, ...(await service.sampleNow()) }))
+
+    // Additive storage-advisor API. Reads are always available so the UI can
+    // explain a non-Windows platform instead of mistaking it for a failure.
+    add('/storage', ['GET'], () => service.storage())
+    add('/scan/start', ['POST'], async (request) => {
+      const value = await body(request)
+      return service.startStorageScan(value.mode ?? 'quick')
+    })
+    add('/scan/status', ['GET'], () => service.scanState())
+    add('/scan/cancel', ['POST'], () => service.cancelStorageScan())
+    add('/scan/compare', ['GET'], (_request, params) => service.compareStorage(
+      decode(params.get('from')), decode(params.get('to')),
+    ))
+    add('/guide', ['GET'], (_request, params) => service.storageGuide(decode(params.get('id'))))
+    add('/advisor/settings', ['GET', 'POST'], async (request) => {
+      if (request.method === 'GET') return service.advisorSettings()
+      return service.updateAdvisorSettings(await body(request))
+    })
+    add('/watches', ['GET', 'POST'], async (request) => {
+      if (request.method === 'GET') return service.listDirectoryWatches()
+      return service.addDirectoryWatch(await body(request))
+    })
+    add('/watches/update', ['POST'], async (request) => {
+      const value = await body(request)
+      const id = idFrom(value.id)
+      const { id: _ignored, ...patch } = value
+      return service.updateDirectoryWatch(id, patch)
+    })
+    add('/watches/remove', ['POST'], async (request) => {
+      const value = await body(request)
+      return service.removeDirectoryWatch(idFrom(value.id))
+    })
+    add('/watches/check', ['POST'], async (request) => {
+      const value = await body(request)
+      return service.checkDirectoryWatch(idFrom(value.id))
+    })
   } catch (error) {
     for (const dispose of disposers.splice(0)) {
       try { Promise.resolve(dispose()).catch(() => {}) } catch {}

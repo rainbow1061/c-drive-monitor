@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "C: Drive Monitor",
-    "description": "Tracks C: drive capacity over time, highlights software with high write activity, and warns about low space or rapid growth."
+    "description": "Tracks C: drive capacity, inspects directory and software usage, monitors folder growth, and warns about low space or rapid growth."
   }
 }

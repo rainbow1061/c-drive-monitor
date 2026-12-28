@@ -25,7 +25,7 @@ test('the browser entry registers the visible sidebar label as C盘监控', () =
   new Function('window', source)(window)
   assert.equal(definition.id, 'c-drive-monitor')
   const reactStub = {
-    createElement() {}, useState() {}, useEffect() {}, useRef() {}, useMemo() {},
+    createElement() {}, useState() {}, useEffect() {}, useRef() {}, useMemo() {}, Component: class {},
   }
   const plugin = definition.factory(id => {
     assert.equal(id, 'react')
@@ -60,4 +60,12 @@ test('overview places the previous-sample delta under the today baseline note wi
   const source = readFileSync(join(ROOT, 'src', 'client', 'index.js'), 'utf8')
   assert.match(source, /h\('small', null, todayNote\),\s*h\('small', \{ className: 'cdm-mini-compare' \},\s*'较上次采样 ',\s*h\('b'/)
   assert.doesNotMatch(source, /cdm-hero-previous|已用空间减少|已用空间增加'/)
+})
+
+test('panel registration has an error boundary and refreshes a reused hot-update stylesheet', () => {
+  const source = readFileSync(join(ROOT, 'src', 'client', 'index.js'), 'utf8')
+  assert.match(source, /class PanelBoundary extends React\.Component/)
+  assert.match(source, /static getDerivedStateFromError\(error\)/)
+  assert.match(source, /h\(PanelBoundary, null, h\(App\)\)/)
+  assert.match(source, /if \(style\.textContent !== CSS\) style\.textContent = CSS/)
 })

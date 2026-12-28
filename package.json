@@ -1,7 +1,7 @@
 {
   "name": "c-drive-monitor",
-  "version": "1.0.0",
-  "description": "Monitor C: drive capacity, history, storage growth, and process write clues inside DeepSeek Harness.",
+  "version": "1.1.0",
+  "description": "Monitor C: drive capacity, inspect Windows disk usage, track directory growth, and find process write clues inside DeepSeek Harness.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://github.com/rainbow1061/c-drive-monitor#readme",

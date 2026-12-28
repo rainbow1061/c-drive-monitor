@@ -33,8 +33,8 @@ function routesFixture() {
 
 test('routes register exact owner-authenticated paths and validate queries', async () => {
   const fixture = routesFixture()
-  assert.equal(fixture.entries.length, 7)
-  assert.equal(new Set(fixture.entries.map(entry => entry.path)).size, 7)
+  assert.equal(fixture.entries.length, 18)
+  assert.equal(new Set(fixture.entries.map(entry => entry.path)).size, 18)
   assert.ok(fixture.entries.every(entry => entry.path.startsWith('/api/cdrive-monitor/')))
   assert.ok(fixture.entries.every(entry => entry.requestBody === 'buffered'))
   assert.deepEqual(
@@ -55,7 +55,7 @@ test('routes register exact owner-authenticated paths and validate queries', asy
   const preferences = await fixture.get('/api/cdrive-monitor/preferences').fetch(new Request('http://local/api/cdrive-monitor/preferences'))
   assert.deepEqual(await preferences.json(), { route: 'getPreferences' })
   await fixture.dispose()
-  assert.equal(fixture.disposed.length, 7)
+  assert.equal(fixture.disposed.length, 18)
 })
 
 test('preference and sampling routes return structured success and errors', async () => {

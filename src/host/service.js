@@ -8,19 +8,12 @@ import {
   summarizeTodayChange,
 } from './engine.js'
 import { createSystemSampler } from './sampler.js'
+import { ServiceError } from './errors.js'
+import { StorageAdvisor } from './advisor.js'
 
 // A failed or replaced plugin scope may leave its old async sampler behind.
 // The latest successfully started service owns the single sampling lease.
 const ACTIVE_SERVICE = Symbol.for('c-drive-monitor.active-service')
-
-export class ServiceError extends Error {
-  constructor(code, message, status = 400, details) {
-    super(message)
-    this.code = code
-    this.status = status
-    this.details = details
-  }
-}
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value))
@@ -42,6 +35,8 @@ export class MonitorService {
     alertId = (kind, severity) => makeId(`${kind}_${severity}`),
     retentionSweep = 200,
     processSweep = 100,
+    advisor = null,
+    advisorOptions = {},
   } = {}) {
     this.ctx = ctx
     this.sampler = sampler
@@ -77,6 +72,8 @@ export class MonitorService {
     this.nextDueAt = null
     this._sampling = null
     this._settingsChain = Promise.resolve()
+    this.advisor = advisor ?? new StorageAdvisor(this, advisorOptions)
+    this.advisorError = null
   }
 
   async start() {
@@ -103,6 +100,14 @@ export class MonitorService {
       this._load()
       this.ready = true
       globalThis[ACTIVE_SERVICE] = this
+      try {
+        await this.advisor.start()
+      } catch (error) {
+        // The original capacity dashboard remains usable even if an additive
+        // advisor table cannot be opened on an unusual storage backend.
+        this.advisorError = String(error?.message || error)
+        this.ctx.logger?.warn?.('c-drive-monitor: storage advisor did not start', error)
+      }
       // Never block plugin activation on PowerShell/statfs. The dashboard can
       // already read persisted history while this first capture runs.
       this._scheduleNext(150)
@@ -515,6 +520,11 @@ export class MonitorService {
         // interval. Do not capture a catch-up sample for paused time.
         this._scheduleNext(next.intervalSec * 1000)
       }
+      try {
+        await this.advisor.preferencesChanged()
+      } catch (error) {
+        this.ctx.logger?.warn?.('c-drive-monitor: advisor preferences refresh failed', error)
+      }
       return clone(next)
     }
     const result = this._settingsChain.then(run, run)
@@ -531,6 +541,77 @@ export class MonitorService {
     return clone(this.preferences)
   }
 
+  _readyAdvisor() {
+    if (!this.advisor.started) {
+      throw new ServiceError('advisor-unavailable', `存储空间体检未能启动${this.advisorError ? `：${this.advisorError}` : ''}`, 503)
+    }
+    return this.advisor
+  }
+
+  supportedAdvisor() {
+    return this.advisor.platform === 'win32'
+  }
+
+  storageAdvisor() {
+    return this.advisor
+  }
+
+  storage() {
+    return this._readyAdvisor().getStorage()
+  }
+
+  scanState() {
+    return this._readyAdvisor().getScanState()
+  }
+
+  startStorageScan(mode) {
+    return this._readyAdvisor().startScan(mode)
+  }
+
+  awaitStorageScan() {
+    return this._readyAdvisor().awaitScan()
+  }
+
+  cancelStorageScan() {
+    return this._readyAdvisor().cancelScan()
+  }
+
+  compareStorage(from, to) {
+    return this._readyAdvisor().compareStorage(from, to)
+  }
+
+  storageGuide(id) {
+    return this._readyAdvisor().getGuide(id)
+  }
+
+  advisorSettings() {
+    return this._readyAdvisor().getAdvisorSettings()
+  }
+
+  updateAdvisorSettings(patch) {
+    return this._readyAdvisor().updateAdvisorSettings(patch)
+  }
+
+  listDirectoryWatches() {
+    return this._readyAdvisor().listWatches()
+  }
+
+  addDirectoryWatch(input) {
+    return this._readyAdvisor().addWatch(input)
+  }
+
+  updateDirectoryWatch(id, patch) {
+    return this._readyAdvisor().updateWatch(id, patch)
+  }
+
+  removeDirectoryWatch(id) {
+    return this._readyAdvisor().removeWatch(id)
+  }
+
+  checkDirectoryWatch(id) {
+    return this._readyAdvisor().checkWatch(id)
+  }
+
   async stop() {
     this.stopped = true
     if (globalThis[ACTIVE_SERVICE] === this) delete globalThis[ACTIVE_SERVICE]
@@ -539,7 +620,11 @@ export class MonitorService {
     this.nextDueAt = null
     try { await this._sampling } catch {}
     try { await this._settingsChain } catch {}
+    try { await this.advisor.stop() } catch {}
     try { await this.store?.close() } catch {}
     this.store = null
   }
 }
+
+// Kept as a public re-export for the existing browser entry and tests.
+export { ServiceError }

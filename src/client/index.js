@@ -44,9 +44,29 @@ window.__ModuleLoader__.load({
       ['30d', '30 天'], ['90d', '90 天'], ['all', '全部'],
     ]
     const TABS = [
-      ['overview', '总览'], ['sources', '写入线索'], ['history', '时间点'],
+      ['overview', '总览'], ['storage', '空间体检'], ['apps', '软件归属'], ['watch', '目录监控'],
+      ['guide', '迁移指南'], ['sources', '写入线索'], ['history', '时间点'],
       ['alerts', '预警'], ['settings', '设置'],
     ]
+    const GUIDE_LIST = [
+      ['user-folders', '个人文件夹', 'medium'], ['wechat-data', '微信聊天文件', 'medium'],
+      ['qq-data', 'QQ 文件', 'high'], ['steam-library', 'Steam 游戏库', 'low'],
+      ['docker-desktop', 'Docker 镜像', 'high'], ['wsl-disk', 'WSL 虚拟磁盘', 'high'],
+      ['browser-cache', '浏览器缓存', 'low'], ['windows-update-cleanup', 'Windows 更新清理', 'medium'],
+      ['temp-files', '临时文件', 'medium'], ['windows-old', '旧 Windows 安装', 'medium'],
+      ['dev-caches', '开发工具缓存', 'medium'], ['program-reinstall', '程序本体', 'high'],
+      ['system-files', '系统文件', 'high'],
+    ]
+    const RISK_LABELS = { low: ['低风险', 'ok'], medium: ['需要确认', 'warn'], high: ['高风险', 'danger'] }
+    const DISPOSITION_LABELS = {
+      cleanup: '可以清理', migrate: '可以迁移', conditional: '需要确认', do_not_move: '不要直接移动', unknown: '归属不明',
+    }
+    const KIND_LABELS = { system: '系统', cache: '缓存', data: '数据', program: '程序' }
+    const WATCH_INTERVALS = [[15, '15 分钟'], [60, '1 小时'], [360, '6 小时'], [1440, '24 小时']]
+    const WATCH_STATES = {
+      pending: ['待检查', 'neutral'], ok: ['正常', 'ok'], missing: ['目录不存在', 'danger'],
+      unavailable: ['暂不可读', 'warn'], error: ['检查失败', 'danger'], paused: ['已暂停', 'neutral'],
+    }
     const PROCESS_LABELS = {
       ok: '正常', baseline: '正在建立基线', degraded: '本轮读取失败', unavailable: '暂不可用', disabled: '未启用',
     }
@@ -334,13 +354,17 @@ window.__ModuleLoader__.load({
     }
 
     function AlertSummary({ alert }) {
-      const low = alert.kind === 'low_space'
       return h('div', { className: `cdm-alert-summary cdm-alert-${alert.severity}` },
         h('span', { className: 'cdm-alert-icon' }, h(SmallIcon, { name: 'alert' })),
         h('div', { className: 'cdm-alert-copy' },
-          h('strong', null, low ? (alert.severity === 'critical' ? 'C 盘空间严重不足' : 'C 盘可用空间偏低') : 'C 盘正在快速增长'),
+          h('strong', null, alertTitle(alert)),
           h('span', null, alertSummaryText(alert))),
         h('span', { className: 'cdm-alert-since' }, `${formatDateTime(alert.startedAt)} 起`))
+    }
+    function alertTitle(alert) {
+      if (alert.kind === 'low_space') return alert.severity === 'critical' ? 'C 盘空间严重不足' : 'C 盘可用空间偏低'
+      if (alert.kind === 'watch_growth') return '监控目录占用快速增长'
+      return 'C 盘短时间内增长过快'
     }
     function alertSummaryText(alert) {
       if (alert.kind === 'low_space') {
@@ -348,6 +372,11 @@ window.__ModuleLoader__.load({
         if (Number.isFinite(alert.threshold?.freeGiB)) parts.push(`可用空间低于 ${alert.threshold.freeGiB} GiB`)
         if (Number.isFinite(alert.threshold?.usedPct)) parts.push(`使用率达到 ${alert.threshold.usedPct}%`)
         return parts.length ? parts.join(' 或 ') : '可用空间触及设定阈值'
+      }
+      if (alert.kind === 'watch_growth') {
+        const window = Number.isFinite(alert.threshold?.windowMin) ? alert.threshold.windowMin : null
+        const growth = asNumber(alert.growthBytes ?? alert.peakDeltaBytes ?? alert.currentDeltaBytes)
+        return `${alert.watchPath || '所选目录'}：${window ? `最近 ${window} 分钟` : '短时间内'}占用增加${Number.isFinite(growth) ? ` ${formatBytes(growth)}` : '超过阈值'}`
       }
       const window = Number.isFinite(alert.threshold?.windowMin) ? alert.threshold.windowMin : null
       const amount = alert.threshold?.rapidGiB
@@ -558,11 +587,17 @@ window.__ModuleLoader__.load({
 
     function AlertCard({ alert }) {
       const low = alert.kind === 'low_space'
+      const watch = alert.kind === 'watch_growth'
       const active = alert.status === 'active'
       const metric = []
       if (low) {
         metric.push(`已用峰值 ${formatPercent(alert.peakUsedPct)}`)
         metric.push(`最低可用 ${formatBytes(alert.minFreeBytes)}`)
+      } else if (watch) {
+        const peak = alert.peakDeltaBytes ?? alert.growthBytes
+        const current = alert.currentDeltaBytes
+        if (peak !== undefined) metric.push(`窗口内最大增量 ${formatBytes(peak)}`)
+        if (current !== undefined && asNumber(current) !== asNumber(peak)) metric.push(`最近一次增量 ${formatBytes(current)}`)
       } else {
         const peak = alert.peakDeltaBytes ?? alert.currentDeltaBytes
         if (peak !== undefined) metric.push(`窗口内最大增量 ${formatBytes(peak)}`)
@@ -573,7 +608,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'cdm-alert-card-title' },
             h('span', { className: 'cdm-alert-icon' }, h(SmallIcon, { name: low ? 'shield' : 'trend' })),
             h('div', null,
-              h('h3', null, low ? (alert.severity === 'critical' ? 'C 盘空间严重不足' : 'C 盘可用空间偏低') : 'C 盘短时间内增长过快'),
+              h('h3', null, alertTitle(alert)),
               h('p', null, alertSummaryText(alert)))),
           h('div', { className: 'cdm-alert-badges' },
             h(Badge, { tone: alert.severity === 'critical' ? 'danger' : 'warn' }, alert.severity === 'critical' ? '严重' : '提醒'),
@@ -736,8 +771,547 @@ window.__ModuleLoader__.load({
           h('span', { className: 'cdm-muted cdm-save-note' }, dirty ? '有尚未保存的修改' : '当前显示的是已保存的设置')))
     }
 
+    function useStorage(revision) {
+      const [data, setData] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [retry, setRetry] = useState(0)
+      useEffect(() => {
+        const controller = new AbortController()
+        let alive = true
+        setError('')
+        apiRequest('storage', { signal: controller.signal }).then(result => {
+          if (alive) { setData(result); setLoading(false) }
+        }).catch(err => {
+          if (alive && err.name !== 'AbortError') { setError(err.message); setLoading(false) }
+        })
+        return () => { alive = false; controller.abort() }
+      }, [revision, retry])
+      const running = data?.scan?.status === 'running'
+      useEffect(() => {
+        if (!running) return undefined
+        const controller = new AbortController()
+        let alive = true
+        const timer = setInterval(() => {
+          apiRequest('storage', { signal: controller.signal }).then(result => {
+            if (alive) { setData(result); setLoading(false) }
+          }).catch(() => {})
+        }, 1400)
+        return () => { alive = false; clearInterval(timer); controller.abort() }
+      }, [running, revision])
+      return { data, setData, loading, error, retry: () => setRetry(value => value + 1) }
+    }
+
+    function ScanProgress({ scan, onCancel }) {
+      const p = scan.progress || {}
+      const running = scan.status === 'running'
+      if (!running) return null
+      return h('section', { className: 'cdm-card cdm-progress-card', role: 'status', 'aria-live': 'polite' },
+        h('div', { className: 'cdm-progress-head' },
+          h('span', { className: 'cdm-spinner', 'aria-hidden': 'true' }),
+          h('div', null,
+            h('strong', null, scan.mode === 'deep' ? '正在深度体检整个 C 盘…' : '正在快速体检常见目录…'),
+            h('p', null, '只读取文件名和大小等元数据，不打开文件内容，也不会修改或删除文件。')),
+          onCancel ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', onClick: onCancel }, '取消扫描') : null),
+        h('div', { className: 'cdm-progress-grid' },
+          h('span', null, `文件 ${Number(p.files || 0).toLocaleString()}`),
+          h('span', null, `目录 ${Number(p.dirs || 0).toLocaleString()}`),
+          h('span', null, `已统计 ${formatBytes(p.allocatedBytes || 0)}`)),
+        p.currentPath ? h('div', { className: 'cdm-progress-path', title: p.currentPath }, p.currentPath) : null)
+    }
+
+    function AdvisorSettingsCard() {
+      const [form, setForm] = useState(null)
+      const [saved, setSaved] = useState(null)
+      const [error, setError] = useState('')
+      const [message, setMessage] = useState('')
+      const [saving, setSaving] = useState(false)
+      const [retry, setRetry] = useState(0)
+      useEffect(() => {
+        let alive = true
+        setError('')
+        apiRequest('advisor/settings').then(result => {
+          if (!alive) return
+          const next = { growthAlertsEnabled: result.growthAlertsEnabled, growthGiB: String(result.growthGiB), growthWindowMin: String(result.growthWindowMin) }
+          setForm(next); setSaved(next)
+        }).catch(err => { if (alive) setError(err.message) })
+        return () => { alive = false }
+      }, [retry])
+      if (error && !form) return h('section', { className: 'cdm-card cdm-settings-group' }, h(ErrorBox, { message: error, onRetry: () => setRetry(v => v + 1) }))
+      if (!form) return h('section', { className: 'cdm-card cdm-settings-group' }, h(Loading, { label: '正在读取目录增长预警设置…' }))
+      const dirty = JSON.stringify(form) !== JSON.stringify(saved)
+      function change(key, value) { setForm(prev => ({ ...prev, [key]: value })); setMessage('') }
+      async function save(event) {
+        event.preventDefault()
+        const gib = Number(form.growthGiB)
+        const windowMin = Number(form.growthWindowMin)
+        if (!Number.isFinite(gib) || gib < 0.1) { setError('增长阈值不能小于 0.1 GiB。'); return }
+        if (!Number.isInteger(windowMin) || windowMin < 5 || windowMin > 1440) { setError('观察窗口必须是 5 到 1440 分钟之间的整数。'); return }
+        setSaving(true); setError(''); setMessage('')
+        try {
+          const result = await apiRequest('advisor/settings', { method: 'POST', body: { growthAlertsEnabled: Boolean(form.growthAlertsEnabled), growthGiB: gib, growthWindowMin: windowMin } })
+          const next = { growthAlertsEnabled: result.growthAlertsEnabled, growthGiB: String(result.growthGiB), growthWindowMin: String(result.growthWindowMin) }
+          setForm(next); setSaved(next); setMessage('目录增长预警设置已保存。')
+        } catch (err) { setError(err.message) }
+        finally { setSaving(false) }
+      }
+      return h('form', { className: 'cdm-card cdm-settings-group', onSubmit: save },
+        h('div', { className: 'cdm-section-head' }, h('div', null,
+          h('h2', null, '目录增长预警'),
+          h('p', null, '针对你主动监控的目录，在观察窗口内分配空间增加超过阈值时提醒。需要至少两次跨越窗口的连续样本。'))),
+        h(Toggle, { checked: form.growthAlertsEnabled, onChange: value => change('growthAlertsEnabled', value), label: '启用目录增长预警', hint: '总预警关闭或设置关闭时，不再产生新的目录增长预警；已有的会在下一次检查后关闭。' }),
+        h('div', { className: 'cdm-field-grid cdm-field-grid-2' },
+          h(Field, { id: 'cdm-growth-gib', label: '增长阈值（GiB）' },
+            h('input', { id: 'cdm-growth-gib', type: 'number', min: '0.1', step: '0.1', disabled: !form.growthAlertsEnabled, value: form.growthGiB, onChange: event => change('growthGiB', event.target.value) })),
+          h(Field, { id: 'cdm-growth-window', label: '观察窗口（分钟）', hint: '5–1440 分钟' },
+            h('input', { id: 'cdm-growth-window', type: 'number', min: 5, max: 1440, step: 1, disabled: !form.growthAlertsEnabled, value: form.growthWindowMin, onChange: event => change('growthWindowMin', event.target.value) }))),
+        error ? h('div', { className: 'cdm-form-message cdm-form-error', role: 'alert' }, error) : null,
+        message ? h('div', { className: 'cdm-form-message cdm-form-success', role: 'status' }, message) : null,
+        h('div', { className: 'cdm-settings-actions' },
+          h('button', { type: 'submit', className: 'cdm-btn cdm-btn-primary cdm-btn-small', disabled: saving || !dirty }, saving ? '正在保存…' : '保存目录预警设置'),
+          dirty ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', onClick: () => { setForm(saved); setError(''); setMessage('') } }, '放弃更改') : null))
+    }
+
+    function StorageView({ revision, onOpenGuide }) {
+      const storage = useStorage(revision)
+      const { data, setData, loading, error } = storage
+      const [mode, setMode] = useState('quick')
+      const [busy, setBusy] = useState(false)
+      const [notice, setNotice] = useState('')
+      const [compareFrom, setCompareFrom] = useState('')
+      const [compareTo, setCompareTo] = useState('')
+      const [comparison, setComparison] = useState(null)
+      const [compareBusy, setCompareBusy] = useState(false)
+      const [compareError, setCompareError] = useState('')
+      const scans = data?.scans || []
+      useEffect(() => {
+        if (!scans.length) return
+        const ids = new Set(scans.map(s => s.id))
+        if (!compareTo || !ids.has(compareTo)) setCompareTo(scans[0].id)
+        if (!compareFrom || !ids.has(compareFrom)) setCompareFrom((scans[1] || scans[0]).id)
+      }, [data?.scans])
+      async function startScan() {
+        if (busy) return
+        setBusy(true); setNotice(''); setCompareError('')
+        try {
+          const result = await apiRequest('scan/start', { method: 'POST', body: { mode } })
+          setData(prev => prev ? { ...prev, scan: result } : prev)
+        } catch (err) { setNotice(err.message) }
+        finally { setBusy(false) }
+      }
+      async function cancelScan() {
+        try {
+          const result = await apiRequest('scan/cancel', { method: 'POST', body: {} })
+          setData(prev => prev ? { ...prev, scan: result } : prev)
+        } catch (err) { setNotice(err.message) }
+      }
+      async function compare() {
+        if (!compareFrom || !compareTo || compareFrom === compareTo) { setCompareError('请选择两个不同的扫描快照。'); return }
+        setCompareBusy(true); setCompareError(''); setComparison(null)
+        try {
+          const result = await apiRequest(`scan/compare?from=${encodeURIComponent(compareFrom)}&to=${encodeURIComponent(compareTo)}`)
+          setComparison(result)
+        } catch (err) { setCompareError(err.message) }
+        finally { setCompareBusy(false) }
+      }
+      if (loading && !data) return h(Loading, { label: '正在读取上次空间体检快照…' })
+      if (error && !data) return h(ErrorBox, { message: error, onRetry: storage.retry })
+      if (!data) return h(Loading, {})
+      if (!data.supported) return h(Empty, { title: '空间体检查询仅在 Windows 上可用', children: `当前平台：${data.platform || '未知'}。` })
+      const latest = data.latest
+      const scan = data.scan || {}
+      const totals = latest?.totals
+      const running = scan.status === 'running'
+      return h(React.Fragment, null,
+        error ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `刷新失败：${error}。正在显示上一次数据。`) : null,
+        h('section', { className: 'cdm-card cdm-callout cdm-callout-soft' },
+          h('span', { className: 'cdm-callout-icon' }, h(SmallIcon, { name: 'shield' })),
+          h('div', null,
+            h('strong', null, '空间体检看的是占用，不是每分钟写入量'),
+            h('p', null, '扫描只读目录项和大小，不打开文件内容、不跟随符号链接或目录联接，也不会删除或移动任何文件。快速体检覆盖常见大户目录；深度体检遍历整个 C 盘，耗时更长，但适合核对完整占用。'))),
+        h('section', { className: 'cdm-card cdm-scan-actions' },
+          h('div', { className: 'cdm-scan-mode' },
+            h('strong', null, '选择体检范围'),
+            h('label', { className: 'cdm-check' }, h('input', { type: 'radio', name: 'cdm-scan-mode', checked: mode === 'quick', disabled: running, onChange: () => setMode('quick') }), h('span', null, '快速体检（常见大目录）')),
+            h('label', { className: 'cdm-check' }, h('input', { type: 'radio', name: 'cdm-scan-mode', checked: mode === 'deep', disabled: running, onChange: () => setMode('deep') }), h('span', null, '深度体检（整个 C 盘，可能较久）'))),
+          h('button', { type: 'button', className: 'cdm-btn cdm-btn-primary', disabled: running || busy, onClick: startScan }, running ? '体检进行中…' : (latest ? '开始新的体检' : '开始第一次体检')),
+          h('span', { className: 'cdm-muted' }, '最多保留 30 份且不超过 90 天；可随时取消。')),
+        notice ? h('div', { className: 'cdm-form-message cdm-form-error', role: 'alert' }, notice) : null,
+        h(ScanProgress, { scan, onCancel: cancelScan }),
+        (scan.status === 'failed' && scan.error) ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `上次体检失败：${scan.error}`) : null,
+        (scan.status === 'cancelled') ? h('div', { className: 'cdm-inline-note' }, h(SmallIcon, { name: 'info' }), h('span', null, '上次体检已取消，没有保存不完整的快照。')) : null,
+        !latest && !running ? h(Empty, { title: '还没有空间体检快照', children: '点击上面的按钮建立第一份快照。之后再次体检，就能对比两次之间哪些目录在变大。' }) : null,
+        latest ? h(React.Fragment, null,
+          h('div', { className: 'cdm-inline-meta' },
+            h('span', null, `最近快照：${formatDateTime(latest.finishedAt, true)}`),
+            h('span', null, latest.mode === 'deep' ? '深度体检' : '快速体检'),
+            h('span', null, `耗时 ${Math.max(0, latest.durationMs || 0) / 1000 < 60 ? (Math.max(0, latest.durationMs || 0) / 1000).toFixed(1) + ' 秒' : Math.round((latest.durationMs || 0) / 60000) + ' 分钟'}`),
+            h('span', null, `清晰度：${latest.roots?.length ? latest.roots.length : 0} 个扫描起点`)),
+          h('div', { className: 'cdm-stat-grid cdm-advisor-stats' },
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '已统计的分配空间'), h('strong', { className: 'cdm-stat-value' }, formatBytes(totals.allocatedBytes)), h('small', null, '快速体检只代表开始扫描的范围')),
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '逻辑大小'), h('strong', { className: 'cdm-stat-value' }, formatBytes(totals.logicalBytes)), h('small', null, '所有文件大小之和')),
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '文件 / 目录'), h('strong', { className: 'cdm-stat-value' }, `${Number(totals.fileCount || 0).toLocaleString()} / ${Number(totals.dirCount || 0).toLocaleString()}`), h('small', null, totals.estimatedFiles ? `${Number(totals.estimatedFiles).toLocaleString()} 个为估算` : '来自实际文件元数据')),
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '未计入 / 跳过的条目'), h('strong', { className: 'cdm-stat-value' }, `${Number(totals.inaccessibleCount || 0).toLocaleString()} / ${Number(totals.skippedLinks || 0).toLocaleString()}`), h('small', null, '无权限、重解析点与符号链接不会被强行读取'))),
+          h('section', { className: 'cdm-card cdm-section' },
+            h('div', { className: 'cdm-section-head' }, h('div', null,
+              h('h2', null, '目录占用前列'),
+              h('p', null, '同名目录按实际大小排序；快速体检只扫描常见位置，因此不是完整的全盘排行榜。')),
+              h('span', { className: 'cdm-muted' }, `前 ${Math.min(15, latest.topDirs?.length || 0)} 项`)),
+            latest.topDirs?.length ? h('div', { className: 'cdm-table-wrap' }, h('table', { className: 'cdm-table' },
+              h('thead', null, h('tr', null, h('th', null, '目录'), h('th', null, '分配空间'), h('th', null, '文件数'))),
+              h('tbody', null, latest.topDirs.slice(0, 15).map(dir => h('tr', { key: dir.path },
+                h('td', null, h('div', { className: 'cdm-source-path', title: dir.path }, dir.path)),
+                h('td', null, h('strong', null, formatBytes(dir.allocatedBytes))),
+                h('td', null, Number(dir.fileCount).toLocaleString()))))))
+              : h('p', { className: 'cdm-muted' }, '这份快照没有可显示的目录统计。')),
+          h('details', { className: 'cdm-card cdm-details' },
+            h('summary', null, `大文件 · ${latest.topFiles?.length || 0} 个`),
+            latest.topFiles?.length ? h('div', { className: 'cdm-table-wrap' }, h('table', { className: 'cdm-table' },
+              h('thead', null, h('tr', null, h('th', null, '文件'), h('th', null, '分配空间'), h('th', null, '修改时间'))),
+              h('tbody', null, latest.topFiles.slice(0, 30).map(file => h('tr', { key: file.path },
+                h('td', null, h('div', { className: 'cdm-source-path', title: file.path }, file.path)),
+                h('td', null, h('strong', null, formatBytes(file.allocatedBytes))),
+                h('td', null, file.mtime ? formatDateTime(file.mtime) : '—'))))))
+              : h('p', { className: 'cdm-muted' }, '没有大文件记录。')),
+          h('section', { className: 'cdm-card cdm-section' },
+            h('div', { className: 'cdm-section-head' }, h('div', null,
+              h('h2', null, '清理与迁移线索'),
+              h('p', null, '按路径和安装目录推断，不是对内容的识别。先看说明，再按指南确认；插件不会替你清理或移动。'))),
+            latest.findings?.length ? h('div', { className: 'cdm-finding-list' }, latest.findings.slice(0, 24).map(item => h('article', { className: 'cdm-finding', key: item.id },
+              h('div', { className: 'cdm-finding-main' },
+                h('div', { className: 'cdm-finding-title' },
+                  h('strong', null, item.path),
+                  h('div', { className: 'cdm-badge-row' },
+                    h(Badge, { tone: item.disposition === 'do_not_move' ? 'danger' : item.disposition === 'cleanup' || item.disposition === 'migrate' ? 'ok' : 'neutral' }, DISPOSITION_LABELS[item.disposition] || item.disposition),
+                    h(Badge, { tone: 'neutral' }, KIND_LABELS[item.kind] || item.kind),
+                    item.appName ? h(Badge, { tone: 'info' }, item.appName) : null)),
+                h('p', null, item.reason),
+                h('small', null, `${formatBytes(item.allocatedBytes)} · ${Number(item.fileCount).toLocaleString()} 个文件${item.confidence === 'confirmed' ? ' · 规则明确' : item.confidence === 'likely' ? ' · 可能' : ' · 待确认'}`)),
+              item.guideId ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', onClick: () => onOpenGuide(item.guideId) }, '查看指南') : null)))
+              : h('p', { className: 'cdm-muted' }, '这份快照没有可识别的清理或迁移线索。')),
+          h('section', { className: 'cdm-card cdm-section' },
+            h('div', { className: 'cdm-section-head' }, h('div', null,
+              h('h2', null, '对比两次体检'),
+              h('p', null, '只对两次都进入前列的同一路径精确求差；仅出现一次的条目不把另一份当作 0。'))),
+            scans.length < 2 ? h('p', { className: 'cdm-muted' }, '至少完成两次体检后可以比较。') : h(React.Fragment, null,
+              h('div', { className: 'cdm-compare-controls' },
+                h('label', { className: 'cdm-field' }, h('span', { className: 'cdm-field-label' }, '较早快照'),
+                  h('select', { className: 'cdm-select', value: compareFrom, onChange: e => { setCompareFrom(e.target.value); setComparison(null) } }, scans.map(s => h('option', { key: s.id, value: s.id }, `${formatDateTime(s.finishedAt)} · ${s.mode === 'deep' ? '深度' : '快速'}`)))),
+                h('span', { className: 'cdm-compare-arrow', 'aria-hidden': 'true' }, '→'),
+                h('label', { className: 'cdm-field' }, h('span', { className: 'cdm-field-label' }, '较新快照'),
+                  h('select', { className: 'cdm-select', value: compareTo, onChange: e => { setCompareTo(e.target.value); setComparison(null) } }, scans.map(s => h('option', { key: s.id, value: s.id }, `${formatDateTime(s.finishedAt)} · ${s.mode === 'deep' ? '深度' : '快速'}`)))),
+                h('button', { type: 'button', className: 'cdm-btn cdm-btn-primary', disabled: compareBusy || compareFrom === compareTo, onClick: compare }, compareBusy ? '正在比较…' : '开始比较')),
+              compareError ? h('div', { className: 'cdm-form-message cdm-form-error', role: 'alert' }, compareError) : null,
+              comparison ? h('div', { className: 'cdm-compare-result' },
+                h('div', { className: 'cdm-stat-grid cdm-advisor-stats' },
+                  h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '分配空间变化'), h('strong', { className: `cdm-stat-value ${comparison.totals.allocatedBytes > 0 ? 'is-up' : ''}` }, signedBytes(comparison.totals.allocatedBytes))),
+                  h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '逻辑大小变化'), h('strong', { className: 'cdm-stat-value' }, signedBytes(comparison.totals.logicalBytes))),
+                  h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '文件数变化'), h('strong', { className: 'cdm-stat-value' }, `${comparison.totals.fileCount > 0 ? '+' : ''}${Number(comparison.totals.fileCount).toLocaleString()}`)),
+                  h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '仅出现在一份快照'), h('strong', { className: 'cdm-stat-value' }, `${(comparison.dirs.onlyFrom?.length || 0) + (comparison.dirs.onlyTo?.length || 0)} 个目录`))),
+                h('p', { className: 'cdm-muted' }, comparison.note),
+                h('h3', null, '目录大小变化'), comparison.dirs.changes?.length ? h('div', { className: 'cdm-table-wrap' }, h('table', { className: 'cdm-table' },
+                  h('thead', null, h('tr', null, h('th', null, '目录'), h('th', null, '较早'), h('th', null, '较新'), h('th', null, '变化'))),
+                  h('tbody', null, comparison.dirs.changes.slice(0, 20).map(row => h('tr', { key: row.path },
+                    h('td', null, h('div', { className: 'cdm-source-path', title: row.path }, row.path)),
+                    h('td', null, formatBytes(row.fromBytes)), h('td', null, formatBytes(row.toBytes)),
+                    h('td', { className: row.deltaBytes > 0 ? 'cdm-up' : 'cdm-down' }, signedBytes(row.deltaBytes))))))) : h('p', { className: 'cdm-muted' }, '前列目录中没有共同路径的大小变化。'),
+                h('h3', null, '大文件变化'), comparison.files.changes?.length ? h('div', { className: 'cdm-table-wrap' }, h('table', { className: 'cdm-table' },
+                  h('thead', null, h('tr', null, h('th', null, '文件'), h('th', null, '变化'))),
+                  h('tbody', null, comparison.files.changes.slice(0, 15).map(row => h('tr', { key: row.path },
+                    h('td', null, h('div', { className: 'cdm-source-path', title: row.path }, row.path)),
+                    h('td', { className: row.deltaBytes > 0 ? 'cdm-up' : 'cdm-down' }, signedBytes(row.deltaBytes))))))) : null,
+                (comparison.dirs.onlyTo?.length || comparison.dirs.onlyFrom?.length) ? h('div', { className: 'cdm-inline-note' }, h(SmallIcon, { name: 'info' }), h('span', null, `仅在新快照出现 ${comparison.dirs.onlyTo?.length || 0} 个前列目录，仅在旧快照出现 ${comparison.dirs.onlyFrom?.length || 0} 个。它们未计入上面的精确差值。`)) : null) : null)))
+        : null)
+    }
+
+    function AppsView({ revision, onOpenGuide }) {
+      const storage = useStorage(revision)
+      const { data, setData, loading, error } = storage
+      const [mode, setMode] = useState('quick')
+      const [busy, setBusy] = useState(false)
+      const [notice, setNotice] = useState('')
+      async function startScan() {
+        if (busy) return
+        setBusy(true); setNotice('')
+        try {
+          const result = await apiRequest('scan/start', { method: 'POST', body: { mode } })
+          setData(prev => prev ? { ...prev, scan: result } : prev)
+        } catch (err) { setNotice(err.message) }
+        finally { setBusy(false) }
+      }
+      async function cancelScan() {
+        try {
+          const result = await apiRequest('scan/cancel', { method: 'POST', body: {} })
+          setData(prev => prev ? { ...prev, scan: result } : prev)
+        } catch (err) { setNotice(err.message) }
+      }
+      if (loading && !data) return h(Loading, { label: '正在读取软件归属…' })
+      if (error && !data) return h(ErrorBox, { message: error, onRetry: storage.retry })
+      if (!data) return h(Loading, {})
+      if (!data.supported) return h(Empty, { title: '软件归属仅在 Windows 上可用', children: `当前平台：${data.platform || '未知'}。` })
+      const latest = data.latest
+      const scan = data.scan || {}
+      const running = scan.status === 'running'
+      const apps = latest?.apps || []
+      const findings = latest?.findings || []
+      const knownBytes = apps.reduce((sum, app) => sum + Number(app.allocatedBytes || 0), 0)
+      const otherBytes = latest ? Math.max(0, Number(latest.totals.allocatedBytes || 0) - knownBytes) : 0
+      const order = { cleanup: 0, migrate: 1, conditional: 2, unknown: 3, do_not_move: 4 }
+      const rankedFindings = findings.slice().sort((a, b) => (order[a.disposition] ?? 9) - (order[b.disposition] ?? 9) || Number(b.allocatedBytes) - Number(a.allocatedBytes))
+      return h(React.Fragment, null,
+        error ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `刷新失败：${error}。正在显示上一次数据。`) : null,
+        h('section', { className: 'cdm-card cdm-callout cdm-callout-soft' },
+          h('span', { className: 'cdm-callout-icon' }, h(SmallIcon, { name: 'info' })),
+          h('div', null,
+            h('strong', null, '软件归属是线索，不是精确的“谁在写”'),
+            h('p', null, '这里按文件所在路径和安装目录规则，把占用归到软件或安装目录。共享组件、用户数据、缓存和系统文件未必能归到某个应用；它也不代表实时写入速度。判断“谁在写”请结合“写入线索”和前后快照差值。'))),
+        h('section', { className: 'cdm-card cdm-scan-actions' },
+          h('div', { className: 'cdm-scan-mode' }, h('strong', null, '归属依据最近一次空间体检'),
+            h('span', { className: 'cdm-muted' }, latest ? `快照：${formatDateTime(latest.finishedAt, true)} · ${latest.mode === 'deep' ? '深度' : '快速'}` : '还没有体检快照')),
+          h('label', { className: 'cdm-check' }, h('input', { type: 'checkbox', checked: mode === 'deep', disabled: running, onChange: e => setMode(e.target.checked ? 'deep' : 'quick') }), h('span', null, '深度体检整个 C 盘')),
+          h('button', { type: 'button', className: 'cdm-btn cdm-btn-primary', disabled: running || busy, onClick: startScan }, running ? '体检进行中…' : '重新体检')),
+        notice ? h('div', { className: 'cdm-form-message cdm-form-error', role: 'alert' }, notice) : null,
+        h(ScanProgress, { scan, onCancel: cancelScan }),
+        !latest && !running ? h(Empty, { title: '还没有可用于归属的体检快照', children: '先完成一次空间体检，再回来查看软件占用和清理线索。' }) : null,
+        latest ? h(React.Fragment, null,
+          h('div', { className: 'cdm-stat-grid cdm-advisor-stats' },
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '已识别软件'), h('strong', { className: 'cdm-stat-value' }, `${apps.length} 个`), h('small', null, '依据安装目录与路径规则')),
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '可归属到软件的占用'), h('strong', { className: 'cdm-stat-value' }, formatBytes(knownBytes)), h('small', null, `占已扫描 ${latest.totals.allocatedBytes ? formatPercent(knownBytes / Number(latest.totals.allocatedBytes) * 100) : '—'}`)),
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '其余已扫描占用'), h('strong', { className: 'cdm-stat-value' }, formatBytes(otherBytes)), h('small', null, '可能是用户数据、共享组件、系统或归属不明')),
+            h('div', { className: 'cdm-stat' }, h('span', { className: 'cdm-stat-label' }, '清理 / 迁移线索'), h('strong', { className: 'cdm-stat-value' }, `${rankedFindings.filter(f => f.disposition === 'cleanup' || f.disposition === 'migrate').length} 条`), h('small', null, '只是候选，仍需按指南确认'))),
+          h('section', { className: 'cdm-card cdm-section' },
+            h('div', { className: 'cdm-section-head' }, h('div', null,
+              h('h2', null, '软件占用排行'),
+              h('p', null, '点开一个软件可查看它被识别到的目录、文件数和归属置信度。' + (apps.length > 25 ? '这里显示占用最高的 25 个。' : ''))),
+              h('span', { className: 'cdm-muted' }, `已识别 ${apps.length} 个`)),
+            apps.length ? h('div', { className: 'cdm-app-list' }, apps.slice(0, 25).map((app, index) => h('details', { className: 'cdm-app-row', key: app.id },
+              h('summary', null,
+                h('span', { className: 'cdm-app-rank' }, index + 1),
+                h('span', { className: 'cdm-app-title' }, h('strong', null, app.name || '未知应用'), h('small', null, `${app.publisher || '发行者未知'}${app.version ? ' · ' + app.version : ''}`)),
+                h('span', { className: 'cdm-app-size' }, h('strong', null, formatBytes(app.allocatedBytes)), h('small', null, `${Number(app.fileCount || 0).toLocaleString()} 个文件`)),
+                h(Badge, { tone: app.confidence === 'confirmed' ? 'ok' : 'neutral' }, app.confidence === 'confirmed' ? '归属明确' : app.confidence === 'likely' ? '很可能' : '待确认')),
+              h('div', { className: 'cdm-app-body' }, (app.components || []).map(component => h('div', { className: 'cdm-component-row', key: component.path + component.kind + component.disposition },
+                h('div', null,
+                  h('div', { className: 'cdm-component-path' }, component.path),
+                  h('div', { className: 'cdm-badge-row' }, h(Badge, { tone: 'neutral' }, KIND_LABELS[component.kind] || component.kind), h(Badge, { tone: component.disposition === 'do_not_move' ? 'danger' : 'info' }, DISPOSITION_LABELS[component.disposition] || component.disposition)),
+                  h('small', null, `${formatBytes(component.allocatedBytes)} · ${Number(component.fileCount || 0).toLocaleString()} 个文件`)),
+                component.guideId ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', onClick: () => onOpenGuide(component.guideId) }, '查看指南') : null)))))) : h('p', { className: 'cdm-muted' }, '这次体检没有识别出可归属的软件。')),
+          h('section', { className: 'cdm-card cdm-section' },
+            h('div', { className: 'cdm-section-head' }, h('div', null,
+              h('h2', null, '清理与迁移线索'),
+              h('p', null, '“可以清理/可以迁移”也只表示路径类别合适。程序本体、系统文件和个人数据都标成需要确认或不要直接移动。'))),
+            rankedFindings.length ? h('div', { className: 'cdm-finding-list' }, rankedFindings.slice(0, 20).map(item => h('article', { className: 'cdm-finding', key: item.id },
+              h('div', { className: 'cdm-finding-main' },
+                h('div', { className: 'cdm-finding-title' }, h('strong', null, item.path),
+                  h('div', { className: 'cdm-badge-row' },
+                    h(Badge, { tone: item.disposition === 'do_not_move' ? 'danger' : item.disposition === 'cleanup' || item.disposition === 'migrate' ? 'ok' : 'neutral' }, DISPOSITION_LABELS[item.disposition] || item.disposition),
+                    h(Badge, { tone: 'neutral' }, KIND_LABELS[item.kind] || item.kind),
+                    item.appName ? h(Badge, { tone: 'info' }, item.appName) : null)),
+                h('p', null, item.reason),
+                h('small', null, `${formatBytes(item.allocatedBytes)} · ${Number(item.fileCount || 0).toLocaleString()} 个文件`)),
+              item.guideId ? h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', onClick: () => onOpenGuide(item.guideId) }, '查看指南') : null))) : h('p', { className: 'cdm-muted' }, '没有可显示的清理或迁移线索。')))
+        : null)
+    }
+
+    function GuideView({ guideId: selected, onSelect }) {
+      const [guide, setGuide] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [retry, setRetry] = useState(0)
+      useEffect(() => {
+        const controller = new AbortController()
+        let alive = true
+        setLoading(true); setError(''); setGuide(null)
+        apiRequest(`guide?id=${encodeURIComponent(selected)}`, { signal: controller.signal }).then(result => {
+          if (alive) { setGuide(result); setLoading(false) }
+        }).catch(err => { if (alive && err.name !== 'AbortError') { setError(err.message); setLoading(false) } })
+        return () => { alive = false; controller.abort() }
+      }, [selected, retry])
+      const risk = RISK_LABELS[guide?.risk] || ['未知风险', 'neutral']
+      return h('div', { className: 'cdm-guide-layout' },
+        h('nav', { className: 'cdm-guide-nav', 'aria-label': '迁移指南' },
+          h('strong', null, '按对象找指南'),
+          GUIDE_LIST.map(([id, label]) => h('button', { type: 'button', key: id, className: `cdm-guide-link${id === selected ? ' is-active' : ''}`, 'aria-current': id === selected ? 'page' : undefined, onClick: () => onSelect(id) }, label))),
+        h('div', { className: 'cdm-guide-main' },
+          h('section', { className: 'cdm-card cdm-callout cdm-callout-soft' },
+            h('span', { className: 'cdm-callout-icon' }, h(SmallIcon, { name: 'shield' })),
+            h('div', null, h('strong', null, '先备份，再按官方方法迁移'), h('p', null, '这里只提供步骤和检查清单，不会替你移动、清理或结束任何程序。涉及系统盘、虚拟磁盘和程序安装目录的操作，建议先确认厂商当前文档并准备好备份。'))),
+          error ? h(ErrorBox, { message: error, onRetry: () => setRetry(v => v + 1) }) : null,
+          loading ? h(Loading, { label: '正在读取指南…' }) : null,
+          guide ? h('article', { className: 'cdm-card cdm-guide-article' },
+            h('div', { className: 'cdm-guide-head' }, h('div', null, h('span', { className: 'cdm-eyebrow' }, '操作指南'), h('h2', null, guide.title), h('p', null, guide.summary)), h(Badge, { tone: risk[1] }, risk[0])),
+            guide.appliesTo?.length ? h('div', { className: 'cdm-guide-section' }, h('h3', null, '适用于'), h('ul', null, guide.appliesTo.map((line, i) => h('li', { key: i }, line)))) : null,
+            guide.prerequisites?.length ? h('div', { className: 'cdm-guide-section' }, h('h3', null, '开始前准备'), h('ul', null, guide.prerequisites.map((line, i) => h('li', { key: i }, line)))) : null,
+            guide.steps?.length ? h('div', { className: 'cdm-guide-section' }, h('h3', null, '操作步骤'), h('ol', null, guide.steps.map((line, i) => h('li', { key: i }, line)))) : null,
+            guide.verification?.length ? h('div', { className: 'cdm-guide-section cdm-guide-verify' }, h('h3', null, '完成后核对'), h('ul', null, guide.verification.map((line, i) => h('li', { key: i }, line)))) : null,
+            guide.rollback?.length ? h('div', { className: 'cdm-guide-section' }, h('h3', null, '如果出现问题'), h('ul', null, guide.rollback.map((line, i) => h('li', { key: i }, line)))) : null,
+            guide.reference?.url ? h('div', { className: 'cdm-guide-reference' }, h('a', { href: guide.reference.url, target: '_blank', rel: 'noopener noreferrer' }, `${guide.reference.label || '参考文档'} ↗`)) : null) : null))
+    }
+
+    function WatchSparkline({ samples }) {
+      const values = samples.map(sample => Number(sample.allocatedBytes || 0))
+      if (values.length < 2) return null
+      const width = 320, height = 64, padX = 4, top = 8, bottom = 56
+      const min = Math.min(...values), max = Math.max(...values)
+      const span = max - min || 1
+      const points = values.map((value, index) => {
+        const x = padX + (width - padX * 2) * index / (values.length - 1)
+        const y = top + (bottom - top) * (1 - (value - min) / span)
+        return `${x.toFixed(1)},${y.toFixed(1)}`
+      }).join(' ')
+      const last = points.split(' ').at(-1).split(',')
+      return h('div', { className: 'cdm-watch-chart' },
+        h('svg', { viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': `目录大小样本趋势：最小 ${formatBytes(min)}，最大 ${formatBytes(max)}` },
+          h('line', { x1: padX, y1: bottom, x2: width - padX, y2: bottom, className: 'cdm-watch-chart-base' }),
+          h('polyline', { points, className: 'cdm-watch-chart-line' }),
+          h('circle', { cx: last[0], cy: last[1], r: 3, className: 'cdm-watch-chart-dot' })),
+        h('div', { className: 'cdm-watch-chart-caption' },
+          h('span', null, `${formatDateTime(samples[0].t)} · ${formatBytes(values[0])}`),
+          h('span', null, `${formatDateTime(samples.at(-1).t)} · ${formatBytes(values.at(-1))}`)))
+    }
+
+    function WatchView({ revision }) {
+      const [data, setData] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [retry, setRetry] = useState(0)
+      const [form, setForm] = useState({ path: '', label: '', intervalMin: '60' })
+      const [adding, setAdding] = useState(false)
+      const [editingId, setEditingId] = useState('')
+      const [editForm, setEditForm] = useState({ label: '', intervalMin: '60' })
+      const [busyId, setBusyId] = useState('')
+      const [notice, setNotice] = useState(null)
+      useEffect(() => {
+        let alive = true
+        const controller = new AbortController()
+        async function load(initial) {
+          try {
+            const result = await apiRequest('watches', { signal: controller.signal })
+            if (!alive) return
+            setData(result); setLoading(false); setError('')
+          } catch (err) {
+            if (alive && err.name !== 'AbortError') { setError(err.message); setLoading(false) }
+          }
+        }
+        load(true)
+        const timer = setInterval(() => { if (document.visibilityState !== 'hidden') load(false) }, 15000)
+        return () => { alive = false; clearInterval(timer); controller.abort() }
+      }, [revision, retry])
+      function replaceWatch(item) {
+        setData(prev => prev ? { ...prev, items: prev.items.map(watch => watch.id === item.id ? item : watch) } : prev)
+      }
+      async function addWatch(event) {
+        event.preventDefault()
+        if (adding) return
+        const path = form.path.trim()
+        if (!path) { setNotice({ tone: 'error', text: '请填写要监控的文件夹路径，例如 C:\\ProgramData\\MyApp。' }); return }
+        setAdding(true); setNotice(null)
+        try {
+          const created = await apiRequest('watches', { method: 'POST', body: { path, label: form.label.trim(), intervalMin: Number(form.intervalMin) } })
+          setData(prev => prev ? { ...prev, items: prev.items.concat(created) } : prev)
+          setForm({ path: '', label: '', intervalMin: form.intervalMin })
+          setNotice({ tone: 'success', text: '已添加目录监控。首次检查会在稍后自动开始。' })
+        } catch (err) { setNotice({ tone: 'error', text: err.message }) }
+        finally { setAdding(false) }
+      }
+      async function updateWatch(watch, patch, success) {
+        setBusyId(watch.id); setNotice(null)
+        try {
+          const updated = await apiRequest('watches/update', { method: 'POST', body: { id: watch.id, ...patch } })
+          replaceWatch(updated); setNotice({ tone: 'success', text: success })
+        } catch (err) { setNotice({ tone: 'error', text: err.message }) }
+        finally { setBusyId('') }
+      }
+      async function removeWatch(watch) {
+        if (!window.confirm(`移除对「${watch.label}」的目录监控？\n\n只会删除这个目录的监控设置和样本，不会删除目录或其中的文件。`)) return
+        setBusyId(watch.id); setNotice(null)
+        try {
+          await apiRequest('watches/remove', { method: 'POST', body: { id: watch.id } })
+          setData(prev => prev ? { ...prev, items: prev.items.filter(item => item.id !== watch.id) } : prev)
+          if (editingId === watch.id) setEditingId('')
+          setNotice({ tone: 'success', text: '已移除该目录的监控和样本。目录本身没有被改动。' })
+        } catch (err) { setNotice({ tone: 'error', text: err.message }) }
+        finally { setBusyId('') }
+      }
+      async function checkWatch(watch) {
+        if (busyId) return
+        setBusyId(watch.id); setNotice(null)
+        try {
+          const updated = await apiRequest('watches/check', { method: 'POST', body: { id: watch.id } })
+          replaceWatch(updated)
+          setNotice({ tone: updated.lastState === 'ok' ? 'success' : 'error', text: updated.lastState === 'ok' ? `已检查「${updated.label}」。` : `「${updated.label}」检查未成功：${updated.lastError || (WATCH_STATES[updated.lastState] || ['未知状态'])[0]}` })
+        } catch (err) { setNotice({ tone: 'error', text: err.message }) }
+        finally { setBusyId('') }
+      }
+      function beginEdit(watch) { setEditingId(watch.id); setEditForm({ label: watch.label, intervalMin: String(watch.intervalMin) }); setNotice(null) }
+      async function saveEdit(watch) {
+        if (!editForm.label.trim()) { setNotice({ tone: 'error', text: '名称不能为空。' }); return }
+        setBusyId(watch.id)
+        try {
+          const updated = await apiRequest('watches/update', { method: 'POST', body: { id: watch.id, label: editForm.label.trim(), intervalMin: Number(editForm.intervalMin) } })
+          replaceWatch(updated); setEditingId(''); setNotice({ tone: 'success', text: '目录监控设置已更新。' })
+        } catch (err) { setNotice({ tone: 'error', text: err.message }) }
+        finally { setBusyId('') }
+      }
+      if (loading && !data) return h(Loading, { label: '正在读取目录监控…' })
+      if (error && !data) return h(ErrorBox, { message: error, onRetry: () => setRetry(v => v + 1) })
+      if (!data) return h(Loading, {})
+      const watches = data.items || []
+      return h(React.Fragment, null,
+        error ? h('div', { className: 'cdm-inline-error', role: 'alert' }, `刷新失败：${error}。正在显示上一次数据。`) : null,
+        h('section', { className: 'cdm-card cdm-callout cdm-callout-soft' },
+          h('span', { className: 'cdm-callout-icon' }, h(SmallIcon, { name: 'clock' })),
+          h('div', null,
+            h('strong', null, '只盯你选定的文件夹，记录它自己有没有变大'),
+            h('p', null, `最多 ${watches.length >= 10 ? '10' : '10'} 个目录。每次检查只统计该目录内的分配空间和文件数，不读取文件内容、不跟随符号链接，也不会改动目录。样本保留在原来的数据里，移除监控才会删除对应样本。`))),
+        !data.supported ? h(Empty, { title: '目录监控仅在 Windows 上可用' }) : h(React.Fragment, null,
+          notice ? h('div', { className: `cdm-form-message ${notice.tone === 'error' ? 'cdm-form-error' : 'cdm-form-success'}`, role: 'status' }, notice.text) : null,
+          h('form', { className: 'cdm-card cdm-watch-form', onSubmit: addWatch },
+            h('div', { className: 'cdm-section-head' }, h('div', null, h('h2', null, '添加目录监控'), h('p', null, '填写一个本机 C 盘上的真实文件夹。路径无效或不可读时会保留错误信息，不会删除已有样本。'))),
+            h('div', { className: 'cdm-watch-fields' },
+              h('label', { className: 'cdm-field cdm-watch-path-field', htmlFor: 'cdm-watch-path' }, h('span', { className: 'cdm-field-label' }, '文件夹路径'), h('input', { id: 'cdm-watch-path', className: 'cdm-input', type: 'text', placeholder: 'C:\\ProgramData\\Example', value: form.path, spellCheck: false, autoComplete: 'off', onChange: e => setForm(prev => ({ ...prev, path: e.target.value })) })),
+              h('label', { className: 'cdm-field', htmlFor: 'cdm-watch-label' }, h('span', { className: 'cdm-field-label' }, '显示名称（可选）'), h('input', { id: 'cdm-watch-label', className: 'cdm-input', type: 'text', placeholder: '例如：软件数据目录', maxLength: 160, value: form.label, onChange: e => setForm(prev => ({ ...prev, label: e.target.value })) })),
+              h('label', { className: 'cdm-field', htmlFor: 'cdm-watch-interval' }, h('span', { className: 'cdm-field-label' }, '检查间隔'), h('select', { id: 'cdm-watch-interval', className: 'cdm-select', value: form.intervalMin, onChange: e => setForm(prev => ({ ...prev, intervalMin: e.target.value })) }, WATCH_INTERVALS.map(([value, label]) => h('option', { key: value, value }, label)))),
+              h('button', { type: 'submit', className: 'cdm-btn cdm-btn-primary', disabled: adding || watches.length >= 10 }, adding ? '正在验证并添加…' : watches.length >= 10 ? '已达到 10 个上限' : '添加监控'))),
+          watches.length === 0 ? h(Empty, { title: '还没有监控任何目录', children: '在上方添加最想弄清占用变化的文件夹。添加后可以先点一次“立即检查”建立基线，之后等下一次检查出现增长。' })
+            : h('div', { className: 'cdm-watch-list' }, watches.map(watch => {
+              const state = WATCH_STATES[watch.lastState] || [watch.lastState || '未知', 'neutral']
+              const busy = busyId === watch.id
+              const editing = editingId === watch.id
+              const due = watch.enabled && watch.nextDueAt
+                ? (watch.nextDueAt <= Date.now() ? '即将检查' : watch.nextDueAt - Date.now() < 60000 ? `${Math.ceil((watch.nextDueAt - Date.now()) / 1000)} 秒后` : watch.nextDueAt - Date.now() < 3600000 ? `${Math.ceil((watch.nextDueAt - Date.now()) / 60000)} 分钟后` : `${((watch.nextDueAt - Date.now()) / 3600000).toFixed(1)} 小时后`)
+                : null
+              const growth = watch.growth || {}
+              return h('article', { className: 'cdm-card cdm-watch-card', key: watch.id },
+                h('div', { className: 'cdm-watch-head' },
+                  h('div', { className: 'cdm-watch-title' }, h('div', { className: 'cdm-watch-name' }, h('h3', null, watch.label), h(Badge, { tone: state[1], dot: true }, state[0]), h(Badge, { tone: 'neutral' }, (WATCH_INTERVALS.find(i => i[0] === watch.intervalMin) || [0, `${watch.intervalMin} 分钟`])[1])), h('div', { className: 'cdm-watch-path', title: watch.path }, watch.path)),
+                  h('div', { className: 'cdm-watch-actions' },
+                    h('button', { type: 'button', className: 'cdm-btn cdm-btn-small cdm-btn-primary', disabled: busy, onClick: () => checkWatch(watch) }, busy ? '正在检查…' : '立即检查'),
+                    h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', disabled: busy, onClick: () => updateWatch(watch, { enabled: !watch.enabled }, watch.enabled ? '已暂停这个目录的自动检查。' : '已恢复这个目录的自动检查。') }, watch.enabled ? '暂停' : '恢复'),
+                    h('button', { type: 'button', className: 'cdm-btn cdm-btn-small', disabled: busy, onClick: () => editing ? setEditingId('') : beginEdit(watch) }, editing ? '收起' : '编辑'),
+                    h('button', { type: 'button', className: 'cdm-btn cdm-btn-small cdm-btn-ghost', disabled: busy, onClick: () => removeWatch(watch) }, '移除'))),
+                editing ? h('div', { className: 'cdm-watch-edit' },
+                  h('label', { className: 'cdm-field', htmlFor: `cdm-edit-label-${watch.id}` }, h('span', { className: 'cdm-field-label' }, '显示名称'), h('input', { id: `cdm-edit-label-${watch.id}`, className: 'cdm-input', type: 'text', maxLength: 160, value: editForm.label, onChange: e => setEditForm(prev => ({ ...prev, label: e.target.value })) })),
+                  h('label', { className: 'cdm-field', htmlFor: `cdm-edit-interval-${watch.id}` }, h('span', { className: 'cdm-field-label' }, '检查间隔'), h('select', { id: `cdm-edit-interval-${watch.id}`, className: 'cdm-select', value: editForm.intervalMin, onChange: e => setEditForm(prev => ({ ...prev, intervalMin: e.target.value })) }, WATCH_INTERVALS.map(([value, label]) => h('option', { key: value, value }, label)))),
+                  h('button', { type: 'button', className: 'cdm-btn cdm-btn-primary cdm-btn-small', disabled: busy, onClick: () => saveEdit(watch) }, '保存修改')) : null,
+                h('div', { className: 'cdm-watch-stats' },
+                  h('div', null, h('span', null, '最近统计的分配空间'), h('strong', null, watch.lastBytes === null || watch.lastBytes === undefined ? '等待首次检查' : formatBytes(watch.lastBytes)), h('small', null, watch.lastSuccessAt ? `成功于 ${formatDateTime(watch.lastSuccessAt, true)}` : '尚未成功检查')),
+                  h('div', null, h('span', null, '较上一次检查'), h('strong', { className: watch.lastDeltaBytes > 0 ? 'is-up' : watch.lastDeltaBytes < 0 ? 'is-down' : '' }, watch.lastDeltaBytes === null || watch.lastDeltaBytes === undefined ? '—' : signedBytes(watch.lastDeltaBytes)), h('small', null, watch.sampleCount ? `已保存 ${watch.sampleCount} 个样本` : '首次检查只建立基线')),
+                  h('div', null, h('span', null, '自动检查'), h('strong', null, !watch.enabled ? '已暂停' : due || '即将检查'), h('small', null, watch.lastAttemptAt ? `上次尝试 ${formatDateTime(watch.lastAttemptAt, true)}` : '还没有检查记录'))),
+                h('div', { className: `cdm-watch-growth${growth.complete && growth.deltaBytes >= growth.thresholdBytes ? ' is-alert' : ''}` },
+                  h('span', { className: 'cdm-watch-growth-icon' }, h(SmallIcon, { name: 'trend' })),
+                  h('div', null,
+                    h('strong', null, growth.complete ? `观察窗口内净变化 ${signedBytes(growth.deltaBytes)}` : '增长证据还在积累'),
+                    h('p', null, growth.complete ? `窗口 ${growth.windowMin} 分钟 · 提醒阈值 ${formatBytes(growth.thresholdBytes)}。这里只统计这个目录的分配空间变化。` : `需要两次间隔不超过允许范围、且时间差覆盖 ${growth.windowMin} 分钟的连续样本；当前有 ${watch.sampleCount || 0} 个样本。`))),
+                watch.lastState !== 'ok' && watch.lastError ? h('div', { className: 'cdm-watch-error', role: 'alert' }, watch.lastError) : null,
+                watch.samples?.length >= 2 ? h('div', { className: 'cdm-watch-history' }, h('div', { className: 'cdm-watch-history-label' }, '目录大小样本趋势'), h(WatchSparkline, { samples: watch.samples })) : null)
+            })),
+          h(AdvisorSettingsCard, {})))
+    }
+
     function App() {
       const [tab, setTab] = useState('overview')
+      const [guideId, setGuideId] = useState('user-folders')
       const [range, setRange] = useState('24h')
       const [overview, setOverview] = useState(null)
       const [overviewLoading, setOverviewLoading] = useState(true)
@@ -803,6 +1377,10 @@ window.__ModuleLoader__.load({
         setOverview(current => current ? { ...current, preferences } : current)
         setRevision(value => value + 1)
       }
+      function openGuide(id) {
+        if (id) setGuideId(id)
+        setTab('guide')
+      }
 
       const health = overview?.health
       const state = healthInfo(health)
@@ -831,7 +1409,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'cdm-brand-icon' }, h(DriveIcon, { size: 24 })),
               h('div', null,
                 h('h1', null, PRODUCT_NAME),
-                h('p', null, '看清容量变化，找出写入线索，别等磁盘爆满才发现。'))),
+                h('p', null, '看清容量变化，找到占空间的目录与软件，别等磁盘爆满才发现。'))),
             h('div', { className: 'cdm-head-actions' },
               h('div', { className: 'cdm-status', title: health?.lastError?.message || health?.initError || '数据来自本机采样' },
                 h(Badge, { tone: state.tone, dot: true }, state.label),
@@ -854,12 +1432,18 @@ window.__ModuleLoader__.load({
               }, label, id === 'alerts' && activeCount ? h('span', { className: 'cdm-tab-count' }, activeCount) : null))),
             showRanges ? h(RangePicker, { range, onChange: setRange }) : null),
           tab === 'overview' ? h(Overview, { data: overview, onNavigate: setTab }) : null,
+          tab === 'storage' ? h(StorageView, { revision, onOpenGuide: openGuide }) : null,
+          tab === 'apps' ? h(AppsView, { revision, onOpenGuide: openGuide }) : null,
+          tab === 'watch' ? h(WatchView, { revision }) : null,
+          tab === 'guide' ? h(GuideView, { guideId, onSelect: setGuideId }) : null,
           tab === 'sources' ? h(SourcesTab, { range, revision, preferences: overview.preferences }) : null,
           tab === 'history' ? h(HistoryPanel, { revision }) : null,
           tab === 'alerts' ? h(AlertsPanel, { revision }) : null,
-          tab === 'settings' ? h(SettingsPanel, { onSaved: onSavedPreferences }) : null,
+          tab === 'settings' ? h(React.Fragment, null,
+            h(SettingsPanel, { onSaved: onSavedPreferences }),
+            h(AdvisorSettingsCard, {})) : null,
           h('footer', { className: 'cdm-footer' },
-            h('span', null, `数据由本机 DSH 插件保存 · 容量记录保留 ${overview.preferences.retentionDays} 天 · 进程线索最多保留 7 天`),
+            h('span', null, `数据由本机 DSH 插件保存 · 容量记录保留 ${overview.preferences.retentionDays} 天 · 进程线索最多保留 7 天 · 体检快照最多 30 份或 90 天`),
             h('span', null, '不会上传到网络；不会自动删除文件或结束进程。'))))
     }
 
@@ -1117,25 +1701,146 @@ window.__ModuleLoader__.load({
 .cdm-boot-hint{font-size:12px;color:var(--cdm-text3);max-width:430px;margin:6px 0 0;line-height:1.7}
 .cdm-mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px}
 .cdm-table td:first-child{white-space:nowrap}
+.cdm-field-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:13px}
+.cdm-input,.cdm-select{width:100%;min-width:0;border:1px solid var(--cdm-border);border-radius:8px;padding:8px 10px;background:var(--dsw-alias-bg-base,var(--cdm-card));color:var(--cdm-text);font:inherit;font-size:13px;line-height:1.4}
+.cdm-select{cursor:pointer}
+.cdm-input:focus-visible,.cdm-select:focus-visible{outline:2px solid var(--cdm-brand);outline-offset:2px}
+.cdm-scan-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px}
+.cdm-scan-mode{display:flex;align-items:center;gap:14px;flex-wrap:wrap;flex:1;min-width:260px}
+.cdm-progress-card{margin-bottom:14px;border-color:color-mix(in srgb,var(--cdm-brand) 35%,var(--cdm-border))}
+.cdm-progress-head{display:flex;gap:12px;align-items:flex-start}
+.cdm-progress-head>div{flex:1;min-width:0}
+.cdm-progress-head p{margin:3px 0 0;font-size:12px;color:var(--cdm-text2)}
+.cdm-progress-grid{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0 8px;font-size:12.5px;color:var(--cdm-text2)}
+.cdm-progress-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;color:var(--cdm-text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cdm-advisor-stats{margin:6px 0 16px;border-top:0;padding-top:0}
+.cdm-details{margin-bottom:16px}
+.cdm-details summary{cursor:pointer;font-weight:650}
+.cdm-details[open] summary{margin-bottom:10px}
+.cdm-finding-list{display:flex;flex-direction:column;gap:10px}
+.cdm-finding{display:flex;gap:14px;align-items:flex-start;justify-content:space-between;padding:13px 15px;border:1px solid var(--cdm-border-soft);border-radius:11px;background:var(--dsw-alias-bg-base,#fff)}
+.cdm-finding-main{min-width:0;flex:1}
+.cdm-finding-title{display:flex;flex-direction:column;align-items:flex-start;gap:1px}
+.cdm-finding-title>strong{font-size:12px;font-weight:600;line-height:1.55;overflow-wrap:anywhere}
+.cdm-finding p{margin:6px 0 4px;font-size:12.5px;color:var(--cdm-text2)}
+.cdm-finding small{font-size:11.5px;color:var(--cdm-text3)}
+.cdm-badge-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:4px 0}
+.cdm-up{color:var(--cdm-danger)}
+.cdm-compare-controls{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.cdm-compare-controls .cdm-field{min-width:215px;flex:1}
+.cdm-compare-arrow{color:var(--cdm-text3);padding-bottom:8px}
+.cdm-compare-result{margin-top:14px}
+.cdm-compare-result h3{font-size:13px;margin:17px 0 7px}
+.cdm-app-list{border:1px solid var(--cdm-border-soft);border-radius:11px;overflow:hidden;background:var(--dsw-alias-bg-base,#fff)}
+.cdm-app-row+.cdm-app-row{border-top:1px solid var(--cdm-border-soft)}
+.cdm-app-row summary{cursor:pointer;display:flex;align-items:center;gap:12px;padding:13px 15px;list-style:none}
+.cdm-app-row summary::-webkit-details-marker{display:none}
+.cdm-app-row summary:hover{background:color-mix(in srgb,var(--cdm-hover) 65%,transparent)}
+.cdm-app-row[open] summary{border-bottom:1px solid var(--cdm-border-soft)}
+.cdm-app-rank{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;flex:0 0 24px;border-radius:50%;background:var(--cdm-muted-bg);font-size:12px;font-weight:700;color:var(--cdm-text2)}
+.cdm-app-title{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.cdm-app-title strong{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cdm-app-title small{font-size:11.5px;color:var(--cdm-text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cdm-app-size{display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex:0 0 auto}
+.cdm-app-size strong{font-size:13px;font-variant-numeric:tabular-nums}
+.cdm-app-size small{font-size:11px;color:var(--cdm-text3)}
+.cdm-app-body{padding:4px 15px 12px 51px;background:var(--cdm-muted-bg)}
+.cdm-component-row{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:11px 0}
+.cdm-component-row+.cdm-component-row{border-top:1px solid var(--cdm-border-soft)}
+.cdm-component-row>div{min-width:0}
+.cdm-component-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;line-height:1.6;overflow-wrap:anywhere}
+.cdm-component-row small{color:var(--cdm-text3);font-size:11.5px}
+.cdm-guide-layout{display:grid;grid-template-columns:225px minmax(0,1fr);gap:16px;align-items:start}
+.cdm-guide-nav{display:flex;flex-direction:column;gap:2px;padding:12px;background:var(--cdm-card);border:1px solid var(--cdm-border);border-radius:13px;position:sticky;top:4px}
+.cdm-guide-nav>strong{font-size:12px;color:var(--cdm-text3);padding:3px 9px 8px}
+.cdm-guide-link{border:0;background:transparent;text-align:left;border-radius:8px;padding:7px 9px;font-size:12.5px;line-height:1.45;color:var(--cdm-text2)}
+.cdm-guide-link:hover{background:var(--cdm-hover)}
+.cdm-guide-link.is-active{background:color-mix(in srgb,var(--cdm-brand) 11%,transparent);color:var(--cdm-brand-strong);font-weight:650}
+.cdm-guide-main{min-width:0}
+.cdm-guide-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:4px}
+.cdm-guide-head h2{margin:4px 0 5px;font-size:19px;line-height:1.35}
+.cdm-guide-head p{margin:0;font-size:13px;color:var(--cdm-text2)}
+.cdm-guide-section{margin-top:16px;padding-top:13px;border-top:1px solid var(--cdm-border-soft)}
+.cdm-guide-section h3{font-size:13.5px;margin:0 0 6px}
+.cdm-guide-section ul,.cdm-guide-section ol{margin:0;padding-left:21px;font-size:13px;line-height:1.7;color:var(--cdm-text2)}
+.cdm-guide-section li{margin:5px 0}
+.cdm-guide-verify{border-top-color:color-mix(in srgb,var(--cdm-ok) 35%,var(--cdm-border));background:color-mix(in srgb,var(--cdm-ok) 6%,transparent);border-radius:9px;padding:12px 14px;margin-top:17px}
+.cdm-guide-reference{margin-top:15px}
+.cdm-guide-reference a{color:var(--cdm-brand-strong);font-size:13px;font-weight:600}
+.cdm-watch-form{margin-bottom:16px}
+.cdm-watch-fields{display:grid;grid-template-columns:minmax(180px,2fr) minmax(130px,1fr) 145px auto;gap:10px;align-items:end}
+.cdm-watch-form .cdm-section-head{margin-bottom:10px}
+.cdm-watch-list{display:flex;flex-direction:column;gap:12px;margin-bottom:15px}
+.cdm-watch-card{padding:17px}
+.cdm-watch-head{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.cdm-watch-title{min-width:0;flex:1}
+.cdm-watch-name{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.cdm-watch-name h3{font-size:15px;margin:0 2px 0 0}
+.cdm-watch-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;line-height:1.5;color:var(--cdm-text3);margin-top:4px;overflow-wrap:anywhere}
+.cdm-watch-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.cdm-watch-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0}
+.cdm-watch-stats>div{display:flex;flex-direction:column;gap:2px;min-width:0;background:var(--cdm-muted-bg);border-radius:10px;padding:10px 12px}
+.cdm-watch-stats span{font-size:11.5px;color:var(--cdm-text3)}
+.cdm-watch-stats strong{font-size:15px;line-height:1.45}
+.cdm-watch-stats small{font-size:11px;color:var(--cdm-text3);line-height:1.45}
+.cdm-watch-stats .is-up{color:var(--cdm-danger)}
+.cdm-watch-stats .is-down{color:var(--cdm-ok)}
+.cdm-watch-growth{display:flex;gap:9px;align-items:flex-start;padding:10px 12px;border-radius:10px;background:var(--cdm-muted-bg);border:1px solid transparent}
+.cdm-watch-growth.is-alert{background:color-mix(in srgb,var(--cdm-danger) 8%,transparent);border-color:color-mix(in srgb,var(--cdm-danger) 30%,transparent)}
+.cdm-watch-growth-icon{display:inline-flex;color:var(--cdm-text3);padding-top:2px}
+.cdm-watch-growth.is-alert .cdm-watch-growth-icon{color:var(--cdm-danger)}
+.cdm-watch-growth strong{font-size:13px}
+.cdm-watch-growth p{margin:3px 0 0;font-size:12px;line-height:1.55;color:var(--cdm-text2)}
+.cdm-watch-error{margin-top:9px;padding:9px 11px;border-radius:8px;background:color-mix(in srgb,var(--cdm-danger) 8%,transparent);color:var(--cdm-danger);font-size:12px;overflow-wrap:anywhere}
+.cdm-watch-history{margin-top:13px;padding-top:11px;border-top:1px solid var(--cdm-border-soft)}
+.cdm-watch-history-label{font-size:11.5px;color:var(--cdm-text3);margin-bottom:4px}
+.cdm-watch-chart svg{display:block;width:100%;height:64px;overflow:visible}
+.cdm-watch-chart-base{stroke:var(--cdm-border);stroke-width:1}
+.cdm-watch-chart-line{fill:none;stroke:var(--cdm-brand);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.cdm-watch-chart-dot{fill:var(--cdm-brand)}
+.cdm-watch-chart-caption{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--cdm-text3);margin-top:1px}
+.cdm-watch-edit{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;padding:12px;margin-top:12px;background:var(--cdm-muted-bg);border-radius:10px}
+.cdm-watch-edit .cdm-field{min-width:180px;flex:1}
+.cdm-watch-path-field{grid-column:span 1}
+@media(max-width:820px){.cdm-guide-layout{grid-template-columns:1fr}.cdm-guide-nav{position:static;flex-direction:row;flex-wrap:wrap;align-items:center}.cdm-guide-nav>strong{width:100%}.cdm-watch-fields{grid-template-columns:1fr 1fr}.cdm-watch-fields .cdm-watch-path-field{grid-column:1 / -1}}
+@media(max-width:610px){.cdm-watch-fields,.cdm-field-grid-2,.cdm-watch-stats{grid-template-columns:1fr}.cdm-watch-path-field{grid-column:auto}.cdm-finding{flex-direction:column}.cdm-component-row{flex-direction:column;gap:5px}.cdm-app-body{padding-left:15px}.cdm-app-row summary{gap:8px;flex-wrap:wrap}.cdm-app-title{min-width:120px}.cdm-guide-head{flex-direction:column}}
 @media(max-width:980px){.cdm-hero{grid-template-columns:1fr}.cdm-hero-metrics{padding-left:0;border-left:0;padding-top:2px}.cdm-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cdm-field-grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:610px){.cdm-root{padding:15px 12px 26px}.cdm-hero-main{gap:12px}.cdm-gauge,.cdm-gauge svg{width:120px;height:120px;flex-basis:120px}.cdm-hero-metrics{grid-template-columns:1fr}.cdm-mini{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:9px}.cdm-mini span,.cdm-mini small{grid-column:1}.cdm-mini strong{grid-column:2;grid-row:1 / span 2;margin:0}.cdm-brand h1{font-size:20px}.cdm-head-actions{width:100%}.cdm-status{width:100%;margin-bottom:3px}.cdm-field-grid,.cdm-field-grid-4{grid-template-columns:1fr}.cdm-section-head{flex-direction:column;gap:4px}.cdm-chart-hint{display:none!important}.cdm-settings-actions{bottom:-25px}.cdm-hero{padding:15px}.cdm-card{padding:15px}.cdm-used-line strong{font-size:25px}.cdm-free-line{gap:6px}}
 @media(prefers-reduced-motion:reduce){.cdm-btn,.cdm-gauge-fill,.cdm-switch i,.cdm-switch i::after{transition:none}.cdm-spinner,.cdm-btn-spinner{animation-duration:2s}}
 `
 
     function apply(ctx) {
+      class PanelBoundary extends React.Component {
+        constructor(props) { super(props); this.state = { error: null } }
+        static getDerivedStateFromError(error) { return { error } }
+        componentDidCatch(error, info) { console.error('[c-drive-monitor] panel render failed', error, info) }
+        render() {
+          if (!this.state.error) return this.props.children
+          const message = String(this.state.error?.stack || this.state.error?.message || this.state.error)
+          return h('div', { className: 'cdm-root', role: 'alert', style: { padding: '24px' } },
+            h('div', { className: 'cdm-shell' },
+              h('h1', null, PRODUCT_NAME), h('p', null, '面板渲染时遇到问题，数据仍保存在本机。'),
+              h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '12px' } }, message),
+              h('button', { type: 'button', className: 'cdm-btn cdm-btn-primary', onClick: () => this.setState({ error: null }) }, '重试')))
+        }
+      }
       let style = typeof document === 'undefined' ? null : document.getElementById('c-drive-monitor-style')
       let ownsStyle = false
-      if (typeof document !== 'undefined' && !style) {
-        style = document.createElement('style')
-        style.id = 'c-drive-monitor-style'
-        style.textContent = CSS
-        document.head.appendChild(style)
-        ownsStyle = true
+      if (typeof document !== 'undefined') {
+        if (!style) {
+          style = document.createElement('style')
+          style.id = 'c-drive-monitor-style'
+          document.head.appendChild(style)
+          ownsStyle = true
+        }
+        // An already-mounted panel can survive a hot update. Always replace
+        // the stylesheet text so newly added views never run with stale CSS.
+        if (style.textContent !== CSS) style.textContent = CSS
       }
       ctx.effect(() => {
         const offPanel = ctx.slots.register({
           name: 'main', key: PANEL_ID, locale: PANEL_ID,
-        }, () => h(App))
+        }, () => h(PanelBoundary, null, h(App)))
         const offRow = ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 24, locale: PANEL_ID,
           label: () => PRODUCT_NAME,
